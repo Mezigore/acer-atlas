@@ -26,4 +26,5 @@ meson setup "$SRC/build" "$SRC" --prefix=/usr \
     -Dwith_dbus=enabled -Duse_system_spdlog=disabled -Ddynamic_string_tokens=true
 ninja -C "$SRC/build" src/mangoapp
 install -m 755 "$SRC/build/src/mangoapp" "$OUT/mangoapp"
-git -C "$SRC" log --format='mangohud: %h %s' -n 5 >"$OUT/sources.txt"
+n=$(find /ctx/patches/mangohud -name '*.patch' | wc -l)
+{ echo "mangoapp: MangoHud ${MANGOHUD_BASE:0:12} + $n patches:"; git -C "$SRC" log --reverse --format='  %s' -n "$n"; } >"$OUT/sources.txt"

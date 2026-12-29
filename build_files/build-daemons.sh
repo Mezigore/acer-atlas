@@ -18,7 +18,9 @@ checkout() { # name repo commit: the commit plus patches/<name>/*.patch in $SRC/
     git -C "$d" fetch -q --depth 1 "$2" "$3"
     git -C "$d" checkout -q FETCH_HEAD
     git -C "$d" -c user.name=acer-atlas -c user.email=acer-atlas@localhost am -q "/ctx/patches/$1"/*.patch
-    git -C "$d" log --format="$1: %h %s" -n "$(find "/ctx/patches/$1" -name '*.patch' | wc -l)" | tee -a "$OUT/sources.txt"
+    local n
+    n=$(find "/ctx/patches/$1" -name '*.patch' | wc -l)
+    { echo "$1: upstream ${3:0:12} + $n patches:"; git -C "$d" log --reverse --format='  %s' -n "$n"; } | tee -a "$OUT/sources.txt"
 }
 
 checkout inputplumber "$INPUTPLUMBER_REPO" "$INPUTPLUMBER_BASE"

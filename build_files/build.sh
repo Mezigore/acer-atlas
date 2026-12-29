@@ -83,7 +83,6 @@ done
     echo "kernel: $KVER"
     cat $S/kmods/modules.txt
     cat $S/daemons/sources.txt
-    echo "mangoapp: MangoHud ${MANGOHUD_BASE:0:12} + $(find /ctx/patches/mangohud -name '*.patch' | wc -l) patches"
     cat $S/mangoapp/sources.txt
     cat $S/mesa/sources.txt
     cat $S/decky/sources.txt
