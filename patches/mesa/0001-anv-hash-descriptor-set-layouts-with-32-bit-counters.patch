@@ -1,0 +1,32 @@
+anv: count descriptor set layout bindings with 32 bits when hashing
+
+blake3_hash_descriptor_set_layout() and blake3_update_descriptor_set_binding_layout()
+loop over binding_count and array_size with a uint16_t counter. A layout whose highest
+binding is 65535 has 65536 bindings, so the counter wraps before it reaches the end and
+vkCreateDescriptorSetLayout() never returns. bbport (Bloodborne) 0.8-pre1 hung before
+its first frame on every Intel GPU this way. Measured on an Acer Predator Atlas 8 (Arc
+B390), Mesa main c3d4571 and 26.3.3: one binding 65535 hangs, 65534 returns in about
+7 ms; with this change bindings 65535 and 70000 return in 7.3-7.7 ms.
+
+diff --git a/src/intel/vulkan/anv_descriptor_set.c b/src/intel/vulkan/anv_descriptor_set.c
+index 731ebda31e1..9ec90233ecc 100644
+--- a/src/intel/vulkan/anv_descriptor_set.c
++++ b/src/intel/vulkan/anv_descriptor_set.c
+@@ -651,7 +651,7 @@ blake3_update_descriptor_set_binding_layout(struct mesa_blake3 *ctx,
+    BLAKE3_UPDATE_VALUE(ctx, layout->descriptor_sampler_offset);
+ 
+    if (layout->samplers) {
+-      for (uint16_t i = 0; i < layout->array_size; i++) {
++      for (uint32_t i = 0; i < layout->array_size; i++) {
+          /* For embedded samplers, we need to hash the sampler parameters as
+           * the sampler handle is baked into the shader and this ultimately is
+           * part of the shader hash key. We can only consider 2 shaders
+@@ -687,7 +687,7 @@ blake3_hash_descriptor_set_layout(struct anv_descriptor_set_layout *layout)
+    bool embedded_samplers =
+       layout->vk.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT;
+ 
+-   for (uint16_t i = 0; i < layout->binding_count; i++) {
++   for (uint32_t i = 0; i < layout->binding_count; i++) {
+       blake3_update_descriptor_set_binding_layout(&ctx, embedded_samplers,
+                                                   &layout->binding[i]);
+    }
