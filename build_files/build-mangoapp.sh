@@ -6,7 +6,8 @@
 # Wayland) are in the base image; the final stage checks that.
 set -xeuo pipefail
 dnf5 -y install --setopt=install_weak_deps=False gcc-c++ git-core meson ninja-build python3-mako \
-    glslang glfw-devel libglvnd-devel libX11-devel wayland-devel libxkbcommon-devel dbus-devel
+    glslang glfw-devel libglvnd-devel libX11-devel libXi-devel wayland-devel libxkbcommon-devel \
+    dbus-devel libdrm-devel vulkan-loader-devel
 # shellcheck source=/dev/null
 source /ctx/stack.env
 
