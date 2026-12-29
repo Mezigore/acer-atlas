@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""Turn off the Atlas 8's RGB lighting: the logo and the stick rings.
+
+Run as root (the udev rule and acer-atlas-boot.service do):
+  atlas-lights-off [--dry-run] [DEVNAME]
+Both lights take HID feature report 0xA4 (11 bytes with the report ID):
+  a4 <target> <effect> <brightness> <speed> 00 <R> <G> <B> 00 00
+Off is effect 2 (static) with brightness 0. Targets: the logo (I2C HID
+0018:0CF2:5130) 0x80; the stick rings (USB controller 0502:F901, interface 2)
+0x45. DEVNAME (for example hidraw4, udev's %k) limits it to that node, otherwise
+every /sys/class/hidraw node is looked at. A node is written only if its report
+descriptor declares feature report 0xA4 with exactly 10 data bytes. Exit 1 if a
+write failed.
+"""
+import fcntl
+import glob
+import os
+import sys
+
+REPORT = 0xA4
+DATA_BYTES = 10
+# HID_ID -> (target, required HID_PHYS suffix)
+TARGETS = {
+    (0x0CF2, 0x5130): (0x80, None),
+    (0x0502, 0xF901): (0x45, "/input2"),
+}
+
+
+def rd(path):
+    with open(path) as f:
+        return f.read()
+
+
+def rd_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def feature_sizes(desc):
+    """Data bytes per report ID of the feature reports in a report descriptor."""
+    sizes = {}
+    rid = 0
+    count = 0
+    bits = 0
+    i = 0
+    while i < len(desc):
+        b = desc[i]
+        if b == 0xFE:  # long item
+            i += 3 + (desc[i + 1] if i + 1 < len(desc) else 0)
+            continue
+        n = (0, 1, 2, 4)[b & 3]
+        val = int.from_bytes(desc[i + 1:i + 1 + n], "little")
+        tag = b & 0xFC
+        if tag == 0x84:
+            rid = val
+        elif tag == 0x94:
+            count = val
+        elif tag == 0x74:
+            bits = val
+        elif tag == 0xB0:
+            sizes[rid] = sizes.get(rid, 0) + count * bits
+        i += 1 + n
+    return {k: v // 8 for k, v in sizes.items()}
+
+
+def hidiocsfeature(n):
+    return (3 << 30) | (n << 16) | (ord("H") << 8) | 0x06
+
+
+def uevent_fields(node):
+    out = {}
+    for line in rd(f"/sys/class/hidraw/{node}/device/uevent").splitlines():
+        k, _, v = line.partition("=")
+        out[k] = v
+    return out
+
+
+def handle(node, dry_run):
+    """Returns True if fine (written, skipped or not ours), False if a write failed."""
+    try:
+        ev = uevent_fields(node)
+        _, vid, pid = ev["HID_ID"].split(":")
+        key = (int(vid, 16), int(pid, 16))
+    except (OSError, KeyError, ValueError) as e:
+        print(f"{node}: cannot read HID_ID: {e}")
+        return True
+    if key not in TARGETS:
+        return True
+    target, phys_suffix = TARGETS[key]
+    hid_id = f"{key[0]:04X}:{key[1]:04X}"
+    if phys_suffix and not ev.get("HID_PHYS", "").endswith(phys_suffix):
+        return True
+    try:
+        sizes = feature_sizes(rd_bytes(f"/sys/class/hidraw/{node}/device/report_descriptor"))
+    except OSError as e:
+        print(f"{node} {hid_id}: skipped, cannot read the report descriptor: {e}")
+        return True
+    if sizes.get(REPORT) != DATA_BYTES:
+        print(f"{node} {hid_id}: skipped, no feature report 0x{REPORT:02x} of {DATA_BYTES} bytes "
+              f"(found {sizes.get(REPORT)})")
+        return True
+    data = bytearray([REPORT, target, 0x02] + [0] * (DATA_BYTES - 2))
+    if dry_run:
+        print(f"{node} {hid_id} target 0x{target:02x}: would send {data.hex(' ')}")
+        return True
+    try:
+        fd = os.open(f"/dev/{node}", os.O_RDWR)
+        try:
+            n = fcntl.ioctl(fd, hidiocsfeature(len(data)), data)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print(f"{node} {hid_id} target 0x{target:02x}: failed: {e}")
+        return False
+    print(f"{node} {hid_id} target 0x{target:02x}: off ({n})")
+    return True
+
+
+def main():
+    args = sys.argv[1:]
+    dry_run = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if len(args) > 1 or any(a.startswith("-") for a in args):
+        print("usage: atlas-lights-off [--dry-run] [DEVNAME]", file=sys.stderr)
+        return 1
+    if args:
+        nodes = [os.path.basename(args[0])]
+    else:
+        nodes = sorted(os.path.basename(p) for p in glob.glob("/sys/class/hidraw/hidraw*"))
+    ok = True
+    for node in nodes:
+        ok = handle(node, dry_run) and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

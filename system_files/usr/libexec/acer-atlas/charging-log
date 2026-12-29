@@ -1,0 +1,83 @@
+#!/bin/bash
+# Read-only charging logger for the Acer Predator Atlas 8.
+#
+# Runs as the unit acer-atlas-charging-log and writes
+# one file per day to /var/log/atlas-charging/ (kept 30 days), so the evidence survives
+# the journal, which the ucsi_acpi flood empties within hours:
+#   - every 30 s: charger (ACAD), battery status, capacity, charge counter, current,
+#     voltage, charge_behaviour, charge_types, and the USB-C view (typec port0 partner,
+#     power role/mode, ucsi source supply);
+#   - at once: power_supply uevents (charger and battery changes) and the firmware's
+#     acer_wmi events (function 9: charging allowed or not, 11: calibration).
+# If the charger is reported but the charge counter falls by 50 mAh or more within
+# 5 minutes, it logs SUSPECT and notifies logged-in users once per 30 minutes (the
+# firmware has left charging off before, 2026-12-18; or the charger is too weak for
+# the load). It writes nothing to the hardware.
+#
+# Reads sysfs and the journal only.
+set -u
+
+DIR=/var/log/atlas-charging
+BAT=/sys/class/power_supply/BAT1
+AC=/sys/class/power_supply/ACAD
+UCSI=/sys/class/power_supply/ucsi-source-psy-USBC000:001
+mkdir -p $DIR
+
+rd() { cat "$1" 2>/dev/null || echo "-"; }
+sel() { sed -n 's/.*\[\(.*\)\].*/\1/p' "$1" 2>/dev/null; }
+logfile() { echo "$DIR/$(date -u +%F).log"; }
+out() { echo "$(date -u +%FT%TZ) $*" >> "$(logfile)"; }
+
+notify_users() {
+    local bus uid user
+    for bus in /run/user/*/bus; do
+        [[ -S $bus ]] || continue
+        uid=${bus#/run/user/}
+        uid=${uid%/bus}
+        user=$(id -nu "$uid" 2>/dev/null) || continue
+        runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+            notify-send -u critical -a "Charging" -i battery "Charging" "$1" >/dev/null 2>&1 || true
+    done
+}
+
+typec_state() {
+    local p=/sys/class/typec/port0 partner="no"
+    [[ -e /sys/class/typec/port0-partner ]] && partner="yes"
+    echo "typec: partner=$partner role=$(sel $p/power_role) opmode=$(rd $p/power_operation_mode) ucsi_online=$(rd $UCSI/online) ucsi_vmax=$(rd $UCSI/voltage_max) ucsi_imax=$(rd $UCSI/current_max)"
+}
+
+snapshot() {
+    echo "ac=$(rd $AC/online) status=$(rd $BAT/status) capacity=$(rd $BAT/capacity) charge_now=$(rd $BAT/charge_now) current_now=$(rd $BAT/current_now) voltage_now=$(rd $BAT/voltage_now) behaviour=$(sel $BAT/charge_behaviour) types=$(sel $BAT/charge_types) $(typec_state)"
+}
+
+# event listeners (background): power_supply uevents and the firmware's acer_wmi events
+udevadm monitor --kernel --property --subsystem-match=power_supply 2>/dev/null |
+    awk '/^KERNEL\[/ {act=$2} /^POWER_SUPPLY_NAME=/ {n=$0} /^POWER_SUPPLY_ONLINE=/ {o=$0} /^POWER_SUPPLY_STATUS=/ {s=$0}
+         /^$/ {if (n != "") {print act, n, o, s; fflush()} n=""; o=""; s=""}' |
+    while read -r line; do out "UEVENT $line"; done &
+journalctl -k -f -n 0 -o cat --grep 'acer_wmi: Unknown function number - (9|11)' 2>/dev/null |
+    while read -r line; do out "FIRMWARE $line"; done &
+trap 'kill 0' EXIT
+
+out "START $(snapshot)"
+qhist=()
+last_note=0
+while :; do
+    out "$(snapshot)"
+    q=$(rd $BAT/charge_now)
+    if [[ $q =~ ^[0-9]+$ ]]; then
+        qhist+=("$q")
+        (( ${#qhist[@]} > 11 )) && qhist=("${qhist[@]:1}")
+        if [[ "$(rd $AC/online)" == 1 ]] && (( ${#qhist[@]} >= 11 )) && (( qhist[0] - q >= 50000 )); then
+            now=$(date +%s)
+            out "SUSPECT: charger reported but the battery lost $(( qhist[0] - q )) uAh in 5 min"
+            if (( now - last_note >= 1800 )); then
+                last_note=$now
+                notify_users "The charger is reported as connected, but the battery is draining ($(rd $BAT/capacity) %). Unplug the charger and plug it back in (or the charger is too weak for the load)."
+            fi
+        fi
+    fi
+    find $DIR -name '*.log' -mtime +30 -delete 2>/dev/null
+    sleep 30 &
+    wait $!
+done

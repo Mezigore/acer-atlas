@@ -1,0 +1,913 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:14:34 +0000
+Subject: [PATCH 4/4] feat(Acer Atlas 8): select the rear button mode and keep
+ input during holds
+
+The controller only reports M1 and M2 in its "System Hotkeys" rear button
+mode. In the default "Macro" mode it sends the stored mapping instead (RB
+and B on one unit, nothing on another), so the 9a decoding never ran.
+Read the mode with command 26 on interface 1 and select System Hotkeys
+with command 24 when needed; restore the previous mode when the source
+stops. Nothing is saved in the controller's flash.
+
+While a rear button is held, the controller stops its XInput reports and
+sends up to two other held buttons in 9a and the sticks and triggers in
+9b. Emit them during the hold. Afterwards xpad only reports changes
+against its state from before the hold, so at the end of the hold read
+that state from the xpad event device and emit it for everything the
+hold changed.
+
+Tested on a PA08-I51 (BIOS V1.05, controller 0502:f901 release 0105) with
+the deck-uhid target: the mode was selected at start and restored on
+stop; M1, M2 and both arrived as R4, L4 and R4+L4; during a hold A, the
+D-pad, both triggers and the right stick reached the virtual pad; after
+a hold no button or trigger stayed pressed, and A or RT held through a
+rear button press stayed held.
+
+The driver changes and the documentation were generated with an LLM from
+captures of the controller's reports, then reviewed and tested on the
+device.
+
+Assisted-by: LLM
+---
+ docs/acer-atlas-8.md                  |  20 +-
+ src/drivers/acer_atlas/driver.rs      | 322 +++++++++++++++++++++++++-
+ src/drivers/acer_atlas/event.rs       |  94 +++++++-
+ src/drivers/acer_atlas/hid_report.rs  |  86 ++++++-
+ src/input/source/hidraw/acer_atlas.rs | 145 ++++++++++--
+ 5 files changed, 632 insertions(+), 35 deletions(-)
+
+diff --git a/docs/acer-atlas-8.md b/docs/acer-atlas-8.md
+index 5cf1ddf..446ba87 100644
+--- a/docs/acer-atlas-8.md
++++ b/docs/acer-atlas-8.md
+@@ -11,6 +11,8 @@ The native Acer source handles the following reports:
+ | 1 | `9e 00 00 05 00 ...` | Guide tap, including a synthesized release |
+ | 1 | `9a`, byte 1 bit 1 | RightPaddle1 (M1) |
+ | 1 | `9a`, byte 1 bit 2 | LeftPaddle1 (M2) |
++| 1 | `9a`, 16-bit codes at bytes 3 and 5, during a rear hold | up to two other held buttons |
++| 1 | `9b`, during a rear hold | sticks and triggers |
+ | 2 | `37 81 ff` / `37 00 00` | QuickAccess press/release |
+ | 2 | Keyboard report `03`, modifier `08`, Tab usage | Guide hold action |
+ | 2 | Keyboard report `03`, F22 usage | QuickAccess2 hold action |
+@@ -24,8 +26,22 @@ report.
+ 
+ The report layouts were captured on a PA08-I51 with BIOS V1.05, EC 1.3 and USB
+ controller release 0105. Ordinary controls and force feedback continue through
+-xpad. Configure the rear buttons as **System Hotkeys** in Predator Sense to
+-obtain the M1/M2 reports.
++xpad.
++
++The controller only sends `9a` rear button reports in its "System Hotkeys" rear
++button mode. In its default "Macro" mode it sends the rear buttons' stored
++mapping instead (for example as RB and B), or nothing. The source reads the mode
++with command `26` on interface 1 and, if needed, selects the System Hotkeys mode
++with command `24 01 01`. It restores the previous mode when it stops. Neither
++command saves anything in the controller's flash.
++
++While a rear button is held, the controller stops its XInput reports. Instead it
++names up to two other held buttons in `9a` and sends the sticks and triggers in
++`9b`. The source emits these during the hold. Afterwards xpad only reports
++changes against its state from before the hold, so at the end of the hold the
++source reads that state from the xpad event device and emits it for every button
++and axis the hold changed. A button or trigger held through a rear button press
++therefore stays held.
+ 
+ ## Steam integration
+ 
+diff --git a/src/drivers/acer_atlas/driver.rs b/src/drivers/acer_atlas/driver.rs
+index 98ed5a0..c7ace7f 100644
+--- a/src/drivers/acer_atlas/driver.rs
++++ b/src/drivers/acer_atlas/driver.rs
+@@ -1,8 +1,11 @@
+ use std::{
+     ffi::{CString, NulError},
++    mem,
++    path::PathBuf,
+     time::{Duration, Instant},
+ };
+ 
++use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, KeyCode};
+ use hidapi::{HidApi, HidDevice, HidError};
+ use packed_struct::prelude::*;
+ use thiserror::Error;
+@@ -10,16 +13,21 @@ use thiserror::Error;
+ use crate::udev::device::UdevDevice;
+ 
+ use super::{
+-    event::{BinaryInput, ButtonEvent, Event},
++    event::{AxisEvent, BinaryInput, ButtonEvent, Event, JoyAxisInput, TriggerEvent, TriggerInput},
+     hid_report::{
+-        ButtonReport, KeyboardReport, BUTTON_REPORT_ID, BUTTON_REPORT_SIZE, GUIDE_TAP_REPORT,
+-        KEYBOARD_REPORT_ID, KEYBOARD_REPORT_SIZE, KEY_F22, KEY_TAB, QUICK_ACCESS_PRESS_REPORT,
+-        QUICK_ACCESS_RELEASE_REPORT,
++        command_report, ButtonReport, KeyboardReport, StickReport, BUTTON_REPORT_ID,
++        BUTTON_REPORT_SIZE, COMMAND_MODE_REPLY, COMMAND_READ_MODE, COMMAND_SET_MODE,
++        GAMEPAD_MODE_XINPUT, GUIDE_TAP_REPORT, KEYBOARD_REPORT_ID, KEYBOARD_REPORT_SIZE, KEY_A,
++        KEY_B, KEY_DPAD_DOWN, KEY_DPAD_LEFT, KEY_DPAD_RIGHT, KEY_DPAD_UP, KEY_F22, KEY_GUIDE,
++        KEY_LB, KEY_MENU, KEY_QUICK_ACCESS, KEY_RB, KEY_TAB, KEY_THUMB_L, KEY_THUMB_R, KEY_VIEW,
++        KEY_X, KEY_Y, QUICK_ACCESS_PRESS_REPORT, QUICK_ACCESS_RELEASE_REPORT,
++        REAR_MODE_COMBINATION, REPLY_REPORT_ID, STICK_MAX, STICK_REPORT_ID, TRIGGER_MAX,
+     },
+     BUTTON_INTERFACE, HID_TIMEOUT, MENU_INTERFACE, PACKET_SIZE, PID, VID,
+ };
+ 
+ const GUIDE_PULSE: Duration = Duration::from_millis(80);
++const MODE_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+ 
+ /// Errors that can occur in the Acer Atlas driver
+ #[derive(Debug, Error)]
+@@ -41,11 +49,15 @@ pub struct Driver {
+     filtered_events: Vec<Event>,
+     guide_hold: bool,
+     guide_release: Option<Instant>,
++    held_keys: Vec<u16>,
+     interface: i32,
+     m1: bool,
+     m2: bool,
+     quick_access: bool,
+     quick_access_hold: bool,
++    restore_rear_mode: Option<u8>,
++    stick_state: Option<StickReport>,
++    xpad_path: Option<PathBuf>,
+ }
+ 
+ impl Driver {
+@@ -61,17 +73,76 @@ impl Driver {
+ 
+         let path = CString::new(device_info.devnode())?;
+         let device = HidApi::new()?.open_path(&path)?;
+-        Ok(Self {
++        let mut driver = Self {
+             device,
+             filtered_events: Vec::new(),
+             guide_hold: false,
+             guide_release: None,
++            held_keys: Vec::new(),
+             interface,
+             m1: false,
+             m2: false,
+             quick_access: false,
+             quick_access_hold: false,
+-        })
++            restore_rear_mode: None,
++            stick_state: None,
++            xpad_path: None,
++        };
++        if interface == BUTTON_INTERFACE {
++            driver.xpad_path = find_xpad(&device_info);
++            driver.select_rear_mode();
++        }
++        Ok(driver)
++    }
++
++    /// Select the rear button mode that reports M1 and M2 as buttons. The
++    /// previous mode is restored when the driver is dropped.
++    fn select_rear_mode(&mut self) {
++        let (gamepad, rear) = match self.read_mode() {
++            Ok(Some(mode)) => mode,
++            Ok(None) => {
++                log::warn!("No mode reply from the Acer Atlas controller");
++                return;
++            }
++            Err(err) => {
++                log::warn!("Failed to read the Acer Atlas controller mode: {err}");
++                return;
++            }
++        };
++        if gamepad != GAMEPAD_MODE_XINPUT || rear == REAR_MODE_COMBINATION {
++            log::debug!("Acer Atlas controller mode: gamepad {gamepad}, rear buttons {rear}");
++            return;
++        }
++        if let Err(err) = self.write_mode(REAR_MODE_COMBINATION) {
++            log::warn!("Failed to select the Acer Atlas rear button mode: {err}");
++            return;
++        }
++        self.restore_rear_mode = Some(rear);
++        log::info!("Selected Acer Atlas rear button mode {REAR_MODE_COMBINATION} (was {rear})");
++    }
++
++    /// Read the gamepad and rear button modes. Reports that arrive before
++    /// the reply are discarded.
++    fn read_mode(&self) -> Result<Option<(u8, u8)>, DriverError> {
++        self.device.write(&command_report(COMMAND_READ_MODE, &[]))?;
++        let deadline = Instant::now() + MODE_REPLY_TIMEOUT;
++        let mut buffer = [0u8; PACKET_SIZE];
++        while Instant::now() < deadline {
++            let size = self.device.read_timeout(&mut buffer, HID_TIMEOUT)?;
++            if size == PACKET_SIZE
++                && buffer[0] == REPLY_REPORT_ID
++                && buffer[4] == COMMAND_MODE_REPLY
++            {
++                return Ok(Some((buffer[5], buffer[6])));
++            }
++        }
++        Ok(None)
++    }
++
++    fn write_mode(&self, rear: u8) -> Result<(), DriverError> {
++        let report = command_report(COMMAND_SET_MODE, &[GAMEPAD_MODE_XINPUT, rear]);
++        self.device.write(&report)?;
++        Ok(())
+     }
+ 
+     /// Set the events that should not be emitted
+@@ -123,13 +194,149 @@ impl Driver {
+             }
+             return Ok(());
+         }
+-        if report.len() != BUTTON_REPORT_SIZE || report[0] != BUTTON_REPORT_ID {
++        if report.len() != BUTTON_REPORT_SIZE {
+             return Ok(());
+         }
++        match report[0] {
++            BUTTON_REPORT_ID => self.handle_rear_report(report, events),
++            STICK_REPORT_ID => self.handle_stick_report(report, events),
++            _ => Ok(()),
++        }
++    }
+ 
++    /// While a rear button is held the XInput reports stop, so the buttons
++    /// named in this report are emitted here.
++    fn handle_rear_report(
++        &mut self,
++        report: &[u8],
++        events: &mut Vec<Event>,
++    ) -> Result<(), DriverError> {
+         let report = ButtonReport::unpack_from_slice(report)?;
+         update_button(&mut self.m1, report.m1, ButtonEvent::M1, events);
+         update_button(&mut self.m2, report.m2, ButtonEvent::M2, events);
++        if !report.m1 && !report.m2 {
++            self.end_hold(events);
++            return Ok(());
++        }
++
++        let mut keys = Vec::new();
++        for key in [report.key1.to_primitive(), report.key2.to_primitive()] {
++            if key_button(key).is_some() && !keys.contains(&key) {
++                keys.push(key);
++            }
++        }
++        for key in self.held_keys.iter().filter(|key| !keys.contains(key)) {
++            if let Some(button) = key_button(*key) {
++                events.push(button_event(button, false));
++            }
++        }
++        for key in keys.iter().filter(|key| !self.held_keys.contains(key)) {
++            if let Some(button) = key_button(*key) {
++                events.push(button_event(button, true));
++            }
++        }
++        self.held_keys = keys;
++        Ok(())
++    }
++
++    /// After a hold xpad only reports changes against its state from before
++    /// the hold, so that state is emitted for everything the hold changed.
++    /// Without the xpad device, buttons pressed during the hold are released.
++    fn end_hold(&mut self, events: &mut Vec<Event>) {
++        let keys = mem::take(&mut self.held_keys);
++        let sticks = self.stick_state.take();
++        if keys.is_empty() && sticks.is_none() {
++            return;
++        }
++
++        let xpad = self
++            .xpad_path
++            .as_ref()
++            .and_then(|path| evdev::Device::open(path).ok());
++        let pressed = xpad.as_ref().and_then(|xpad| xpad.get_key_state().ok());
++        let axes: Vec<(AbsoluteAxisCode, AbsInfo)> = xpad
++            .as_ref()
++            .and_then(|xpad| xpad.get_absinfo().ok())
++            .map(|axes| axes.collect())
++            .unwrap_or_default();
++
++        for key in keys {
++            if let Some(button) = key_button(key) {
++                events.push(button_event(
++                    button,
++                    xpad_pressed(key, pressed.as_ref(), &axes),
++                ));
++            }
++        }
++        if sticks.is_none() {
++            return;
++        }
++
++        let axis = |code: AbsoluteAxisCode, max: f64| {
++            axes.iter()
++                .find(|(axis, _)| *axis == code)
++                .map(|(_, info)| scale_axis(info, max))
++        };
++        if let (Some(x), Some(y)) = (
++            axis(AbsoluteAxisCode::ABS_X, STICK_MAX),
++            axis(AbsoluteAxisCode::ABS_Y, STICK_MAX),
++        ) {
++            events.push(Event::Axis(AxisEvent::LStick(JoyAxisInput { x, y })));
++        }
++        if let (Some(x), Some(y)) = (
++            axis(AbsoluteAxisCode::ABS_RX, STICK_MAX),
++            axis(AbsoluteAxisCode::ABS_RY, STICK_MAX),
++        ) {
++            events.push(Event::Axis(AxisEvent::RStick(JoyAxisInput { x, y })));
++        }
++        if let Some(value) = axis(AbsoluteAxisCode::ABS_Z, TRIGGER_MAX) {
++            events.push(Event::Trigger(TriggerEvent::ATriggerL(TriggerInput {
++                value,
++            })));
++        }
++        if let Some(value) = axis(AbsoluteAxisCode::ABS_RZ, TRIGGER_MAX) {
++            events.push(Event::Trigger(TriggerEvent::ATriggerR(TriggerInput {
++                value,
++            })));
++        }
++    }
++
++    /// Sticks and triggers while a rear button is held
++    fn handle_stick_report(
++        &mut self,
++        report: &[u8],
++        events: &mut Vec<Event>,
++    ) -> Result<(), DriverError> {
++        let report = StickReport::unpack_from_slice(report)?;
++        // The report sent at the release reads neutral even with a stick
++        // deflected, so only reports during a hold are used.
++        if !report.m1 && !report.m2 {
++            return Ok(());
++        }
++
++        let old = self.stick_state.replace(report);
++        if old.is_none_or(|old| old.left_x != report.left_x || old.left_y != report.left_y) {
++            events.push(Event::Axis(AxisEvent::LStick(JoyAxisInput {
++                x: report.left_x.to_primitive(),
++                y: report.left_y.to_primitive(),
++            })));
++        }
++        if old.is_none_or(|old| old.right_x != report.right_x || old.right_y != report.right_y) {
++            events.push(Event::Axis(AxisEvent::RStick(JoyAxisInput {
++                x: report.right_x.to_primitive(),
++                y: report.right_y.to_primitive(),
++            })));
++        }
++        if old.is_none_or(|old| old.left_trigger != report.left_trigger) {
++            events.push(Event::Trigger(TriggerEvent::ATriggerL(TriggerInput {
++                value: report.left_trigger.to_primitive(),
++            })));
++        }
++        if old.is_none_or(|old| old.right_trigger != report.right_trigger) {
++            events.push(Event::Trigger(TriggerEvent::ATriggerR(TriggerInput {
++                value: report.right_trigger.to_primitive(),
++            })));
++        }
+         Ok(())
+     }
+ 
+@@ -166,6 +373,107 @@ impl Driver {
+     }
+ }
+ 
++impl Drop for Driver {
++    fn drop(&mut self) {
++        let Some(rear) = self.restore_rear_mode else {
++            return;
++        };
++        if let Err(err) = self.write_mode(rear) {
++            log::debug!("Failed to restore the Acer Atlas rear button mode: {err}");
++        }
++    }
++}
++
++/// Find the event device of the controller's xpad interface (USB interface 0)
++fn find_xpad(device_info: &UdevDevice) -> Option<PathBuf> {
++    let device = device_info.get_device().ok()?;
++    let usb = device
++        .parent_with_subsystem_devtype("usb", "usb_device")
++        .ok()??;
++    let mut enumerator = ::udev::Enumerator::new().ok()?;
++    enumerator.match_parent(&usb).ok()?;
++    enumerator.match_subsystem("input").ok()?;
++    enumerator.match_sysname("event*").ok()?;
++    let xpad = enumerator.scan_devices().ok()?.find(|event| {
++        event
++            .parent_with_subsystem_devtype("usb", "usb_interface")
++            .ok()
++            .flatten()
++            .is_some_and(|interface| {
++                interface
++                    .attribute_value("bInterfaceNumber")
++                    .is_some_and(|number| number.to_str() == Some("00"))
++            })
++    })?;
++    let path = xpad.devnode()?.to_path_buf();
++    log::debug!("Found the Acer Atlas xpad device: {path:?}");
++    Some(path)
++}
++
++/// Whether xpad reports the button for a code in [ButtonReport] as pressed
++fn xpad_pressed(
++    key: u16,
++    pressed: Option<&AttributeSet<KeyCode>>,
++    axes: &[(AbsoluteAxisCode, AbsInfo)],
++) -> bool {
++    let button = |code: KeyCode| pressed.is_some_and(|pressed| pressed.contains(code));
++    let hat = |code: AbsoluteAxisCode, direction: i32| {
++        axes.iter()
++            .any(|(axis, info)| *axis == code && info.value().signum() == direction)
++    };
++    match key {
++        KEY_A => button(KeyCode::BTN_SOUTH),
++        KEY_B => button(KeyCode::BTN_EAST),
++        KEY_DPAD_DOWN => hat(AbsoluteAxisCode::ABS_HAT0Y, 1),
++        KEY_DPAD_LEFT => hat(AbsoluteAxisCode::ABS_HAT0X, -1),
++        KEY_DPAD_RIGHT => hat(AbsoluteAxisCode::ABS_HAT0X, 1),
++        KEY_DPAD_UP => hat(AbsoluteAxisCode::ABS_HAT0Y, -1),
++        KEY_LB => button(KeyCode::BTN_TL),
++        KEY_MENU => button(KeyCode::BTN_START),
++        KEY_RB => button(KeyCode::BTN_TR),
++        KEY_THUMB_L => button(KeyCode::BTN_THUMBL),
++        KEY_THUMB_R => button(KeyCode::BTN_THUMBR),
++        KEY_VIEW => button(KeyCode::BTN_SELECT),
++        KEY_X => button(KeyCode::BTN_NORTH),
++        KEY_Y => button(KeyCode::BTN_WEST),
++        _ => false,
++    }
++}
++
++/// Scale an xpad axis to the range of [StickReport]
++fn scale_axis(info: &AbsInfo, max: f64) -> u16 {
++    let range = info.maximum() - info.minimum();
++    if range <= 0 {
++        return 0;
++    }
++    let value = f64::from(info.value() - info.minimum()) / f64::from(range);
++    (value * max).round() as u16
++}
++
++/// Button for a code in [ButtonReport]
++fn key_button(key: u16) -> Option<fn(BinaryInput) -> ButtonEvent> {
++    let button: fn(BinaryInput) -> ButtonEvent = match key {
++        KEY_A => ButtonEvent::A,
++        KEY_B => ButtonEvent::B,
++        KEY_DPAD_DOWN => ButtonEvent::DPadDown,
++        KEY_DPAD_LEFT => ButtonEvent::DPadLeft,
++        KEY_DPAD_RIGHT => ButtonEvent::DPadRight,
++        KEY_DPAD_UP => ButtonEvent::DPadUp,
++        KEY_GUIDE => ButtonEvent::Guide,
++        KEY_LB => ButtonEvent::LB,
++        KEY_MENU => ButtonEvent::Menu,
++        KEY_QUICK_ACCESS => ButtonEvent::QuickAccess,
++        KEY_RB => ButtonEvent::RB,
++        KEY_THUMB_L => ButtonEvent::ThumbL,
++        KEY_THUMB_R => ButtonEvent::ThumbR,
++        KEY_VIEW => ButtonEvent::View,
++        KEY_X => ButtonEvent::X,
++        KEY_Y => ButtonEvent::Y,
++        _ => return None,
++    };
++    Some(button)
++}
++
+ fn button_event(button: fn(BinaryInput) -> ButtonEvent, pressed: bool) -> Event {
+     Event::Button(button(BinaryInput { pressed }))
+ }
+diff --git a/src/drivers/acer_atlas/event.rs b/src/drivers/acer_atlas/event.rs
+index 46b7fd7..15385f7 100644
+--- a/src/drivers/acer_atlas/event.rs
++++ b/src/drivers/acer_atlas/event.rs
+@@ -3,14 +3,19 @@ use std::mem;
+ /// Events that can be emitted by the Acer Atlas driver
+ #[derive(Clone, Debug)]
+ pub enum Event {
++    Axis(AxisEvent),
+     Button(ButtonEvent),
++    Trigger(TriggerEvent),
+ }
+ 
+ impl Event {
+     /// Whether two events are the same type, ignoring payload data
+     pub fn variant_eq(&self, other: &Self) -> bool {
+         match (self, other) {
++            (Event::Axis(a), Event::Axis(b)) => a.variant_eq(b),
+             (Event::Button(a), Event::Button(b)) => a.variant_eq(b),
++            (Event::Trigger(a), Event::Trigger(b)) => a.variant_eq(b),
++            _ => false,
+         }
+     }
+ }
+@@ -22,30 +27,72 @@ pub struct BinaryInput {
+ }
+ 
+ /// Button events from the vendor HID interfaces. Standard gamepad buttons
+-/// come through the xpad evdev device.
++/// come through the xpad evdev device, except while a rear button is held.
+ #[derive(Clone, Debug)]
+ pub enum ButtonEvent {
++    /// A button
++    A(BinaryInput),
++    /// B button
++    B(BinaryInput),
++    /// D-pad down
++    DPadDown(BinaryInput),
++    /// D-pad left
++    DPadLeft(BinaryInput),
++    /// D-pad right
++    DPadRight(BinaryInput),
++    /// D-pad up
++    DPadUp(BinaryInput),
+     /// Guide button
+     Guide(BinaryInput),
++    /// Left bumper
++    LB(BinaryInput),
+     /// M1 rear button
+     M1(BinaryInput),
+     /// M2 rear button
+     M2(BinaryInput),
++    /// Menu button
++    Menu(BinaryInput),
+     /// Quick Access button
+     QuickAccess(BinaryInput),
+     /// Quick Access button hold
+     QuickAccess2(BinaryInput),
++    /// Right bumper
++    RB(BinaryInput),
++    /// Left stick click
++    ThumbL(BinaryInput),
++    /// Right stick click
++    ThumbR(BinaryInput),
++    /// View button
++    View(BinaryInput),
++    /// X button
++    X(BinaryInput),
++    /// Y button
++    Y(BinaryInput),
+ }
+ 
+ impl ButtonEvent {
+     /// Whether the button is pressed
+     pub fn pressed(&self) -> bool {
+         match self {
+-            Self::Guide(input)
++            Self::A(input)
++            | Self::B(input)
++            | Self::DPadDown(input)
++            | Self::DPadLeft(input)
++            | Self::DPadRight(input)
++            | Self::DPadUp(input)
++            | Self::Guide(input)
++            | Self::LB(input)
+             | Self::M1(input)
+             | Self::M2(input)
++            | Self::Menu(input)
+             | Self::QuickAccess(input)
+-            | Self::QuickAccess2(input) => input.pressed,
++            | Self::QuickAccess2(input)
++            | Self::RB(input)
++            | Self::ThumbL(input)
++            | Self::ThumbR(input)
++            | Self::View(input)
++            | Self::X(input)
++            | Self::Y(input) => input.pressed,
+         }
+     }
+ 
+@@ -54,3 +101,44 @@ impl ButtonEvent {
+         mem::discriminant(self) == mem::discriminant(other)
+     }
+ }
++
++/// Axis input contains (x, y) coordinates
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct JoyAxisInput {
++    pub x: u16,
++    pub y: u16,
++}
++
++/// Axis events are events that have (x, y) values
++#[derive(Clone, Debug)]
++pub enum AxisEvent {
++    LStick(JoyAxisInput),
++    RStick(JoyAxisInput),
++}
++
++impl AxisEvent {
++    /// Whether two events are the same type, ignoring payload data
++    pub fn variant_eq(&self, other: &Self) -> bool {
++        mem::discriminant(self) == mem::discriminant(other)
++    }
++}
++
++/// Trigger input contains non-negative integers
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct TriggerInput {
++    pub value: u16,
++}
++
++/// Trigger events contain values indicating how far a trigger is pulled
++#[derive(Clone, Debug)]
++pub enum TriggerEvent {
++    ATriggerL(TriggerInput),
++    ATriggerR(TriggerInput),
++}
++
++impl TriggerEvent {
++    /// Whether two events are the same type, ignoring payload data
++    pub fn variant_eq(&self, other: &Self) -> bool {
++        mem::discriminant(self) == mem::discriminant(other)
++    }
++}
+diff --git a/src/drivers/acer_atlas/hid_report.rs b/src/drivers/acer_atlas/hid_report.rs
+index f0b8400..10221b4 100644
+--- a/src/drivers/acer_atlas/hid_report.rs
++++ b/src/drivers/acer_atlas/hid_report.rs
+@@ -22,7 +22,57 @@ pub const QUICK_ACCESS_PRESS_REPORT: [u8; 3] = [0x37, 0x81, 0xff];
+ /// Report sent on the menu interface when Quick Access is released
+ pub const QUICK_ACCESS_RELEASE_REPORT: [u8; 3] = [0x37, 0, 0];
+ 
+-/// Rear button report from the button interface
++/// Report ID of the stick and trigger report sent while a rear button is held
++pub const STICK_REPORT_ID: u8 = 0x9b;
++
++/// Report ID of commands sent to the button interface
++pub const COMMAND_REPORT_ID: u8 = 0x0f;
++/// Report ID of command replies from the button interface
++pub const REPLY_REPORT_ID: u8 = 0x10;
++/// Command that reads the gamepad and rear button modes
++pub const COMMAND_READ_MODE: u8 = 0x26;
++/// Reply to [COMMAND_READ_MODE]
++pub const COMMAND_MODE_REPLY: u8 = 0x27;
++/// Command that selects the gamepad and rear button modes
++pub const COMMAND_SET_MODE: u8 = 0x24;
++/// Gamepad mode in which the controller enumerates as an XInput pad
++pub const GAMEPAD_MODE_XINPUT: u8 = 1;
++/// Rear button mode that reports the rear buttons in [BUTTON_REPORT_ID]
++/// ("System Hotkeys" in Predator Sense). Mode 0 sends their macro mapping
++/// instead, mode 2 disables them.
++pub const REAR_MODE_COMBINATION: u8 = 1;
++
++/// Button codes in [ButtonReport] while a rear button is held
++pub const KEY_A: u16 = 0x01;
++pub const KEY_B: u16 = 0x02;
++pub const KEY_X: u16 = 0x03;
++pub const KEY_Y: u16 = 0x04;
++pub const KEY_LB: u16 = 0x05;
++pub const KEY_RB: u16 = 0x06;
++pub const KEY_VIEW: u16 = 0x07;
++pub const KEY_MENU: u16 = 0x08;
++pub const KEY_THUMB_L: u16 = 0x09;
++pub const KEY_THUMB_R: u16 = 0x0a;
++pub const KEY_DPAD_UP: u16 = 0x90;
++pub const KEY_DPAD_DOWN: u16 = 0x91;
++pub const KEY_DPAD_LEFT: u16 = 0x92;
++pub const KEY_DPAD_RIGHT: u16 = 0x93;
++pub const KEY_QUICK_ACCESS: u16 = 0xa0;
++pub const KEY_GUIDE: u16 = 0xa1;
++
++/// Build a command report for the button interface
++pub fn command_report(command: u8, args: &[u8]) -> [u8; super::PACKET_SIZE] {
++    let mut report = [0u8; super::PACKET_SIZE];
++    report[0] = COMMAND_REPORT_ID;
++    report[3] = 0x3c;
++    report[4] = command;
++    report[5..5 + args.len()].copy_from_slice(args);
++    report
++}
++
++/// Rear button report from the button interface. While a rear button is held,
++/// the controller stops its XInput reports and names up to two other held
++/// buttons here instead.
+ #[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
+ #[packed_struct(bit_numbering = "msb0", size_bytes = "16")]
+ pub struct ButtonReport {
+@@ -32,8 +82,42 @@ pub struct ButtonReport {
+     pub m2: bool,
+     #[packed_field(bits = "14")]
+     pub m1: bool,
++    #[packed_field(bytes = "3..=4", endian = "lsb")]
++    pub key1: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "5..=6", endian = "lsb")]
++    pub key2: Integer<u16, packed_bits::Bits<16>>,
++}
++
++/// Stick and trigger report sent while a rear button is held. Stick axes are
++/// unsigned with up and left low; triggers range from 0 to [TRIGGER_MAX].
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "16")]
++pub struct StickReport {
++    #[packed_field(bytes = "0")]
++    pub report_id: u8,
++    #[packed_field(bits = "13")]
++    pub m2: bool,
++    #[packed_field(bits = "14")]
++    pub m1: bool,
++    #[packed_field(bytes = "3..=4", endian = "lsb")]
++    pub left_x: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "5..=6", endian = "lsb")]
++    pub left_y: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "7..=8", endian = "lsb")]
++    pub right_x: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "9..=10", endian = "lsb")]
++    pub right_y: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "11..=12", endian = "lsb")]
++    pub left_trigger: Integer<u16, packed_bits::Bits<16>>,
++    #[packed_field(bytes = "13..=14", endian = "lsb")]
++    pub right_trigger: Integer<u16, packed_bits::Bits<16>>,
+ }
+ 
++/// Maximum value of the triggers in [StickReport]
++pub const TRIGGER_MAX: f64 = 1023.0;
++/// Maximum value of the stick axes in [StickReport]
++pub const STICK_MAX: f64 = 65535.0;
++
+ /// Boot keyboard report from the menu interface
+ #[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
+ #[packed_struct(bit_numbering = "msb0", size_bytes = "9")]
+diff --git a/src/input/source/hidraw/acer_atlas.rs b/src/input/source/hidraw/acer_atlas.rs
+index a9274d8..a11aabc 100644
+--- a/src/input/source/hidraw/acer_atlas.rs
++++ b/src/input/source/hidraw/acer_atlas.rs
+@@ -3,12 +3,16 @@ use std::collections::HashSet;
+ use crate::{
+     drivers::acer_atlas::{
+         driver::{Driver, DriverError},
+-        event::{ButtonEvent, Event},
++        event::{AxisEvent, ButtonEvent, Event, TriggerEvent},
++        hid_report::{STICK_MAX, TRIGGER_MAX},
+         BUTTON_INTERFACE,
+     },
+     input::{
+-        capability::{Capability, Gamepad, GamepadButton},
+-        event::{native::NativeEvent, value::InputValue},
++        capability::{Capability, Gamepad, GamepadAxis, GamepadButton, GamepadTrigger},
++        event::{
++            native::NativeEvent,
++            value::{normalize_signed_value, normalize_unsigned_value, InputValue},
++        },
+         source::{EventCapability, InputError, SourceInputDevice, SourceOutputDevice},
+     },
+     udev::device::UdevDevice,
+@@ -66,47 +70,144 @@ fn translate_event(event: Event) -> Option<NativeEvent> {
+     Some(NativeEvent::new(event.to_capability(), value))
+ }
+ 
++fn normalize_axis_value(event: &AxisEvent) -> InputValue {
++    let (AxisEvent::LStick(value) | AxisEvent::RStick(value)) = event;
++    let x = normalize_signed_value(value.x as f64, 0.0, STICK_MAX);
++    let y = normalize_signed_value(value.y as f64, 0.0, STICK_MAX);
++    InputValue::Vector2 {
++        x: Some(x),
++        y: Some(y),
++    }
++}
++
++fn normalize_trigger_value(event: &TriggerEvent) -> InputValue {
++    let (TriggerEvent::ATriggerL(value) | TriggerEvent::ATriggerR(value)) = event;
++    InputValue::Float(normalize_unsigned_value(value.value as f64, TRIGGER_MAX))
++}
++
+ impl EventCapability for Event {
+     fn to_value(&self) -> Option<InputValue> {
+         match self {
++            Event::Axis(axis) => Some(normalize_axis_value(axis)),
+             Event::Button(button) => Some(InputValue::Bool(button.pressed())),
++            Event::Trigger(trigger) => Some(normalize_trigger_value(trigger)),
+         }
+     }
+ 
+     fn to_capability(&self) -> Capability {
+-        let button = match self {
+-            Event::Button(button) => match button {
+-                ButtonEvent::Guide(_) => GamepadButton::Guide,
+-                ButtonEvent::M1(_) => GamepadButton::RightPaddle1,
+-                ButtonEvent::M2(_) => GamepadButton::LeftPaddle1,
+-                ButtonEvent::QuickAccess(_) => GamepadButton::QuickAccess,
+-                ButtonEvent::QuickAccess2(_) => GamepadButton::QuickAccess2,
+-            },
+-        };
+-        Capability::Gamepad(Gamepad::Button(button))
++        match self {
++            Event::Axis(axis) => {
++                let axis = match axis {
++                    AxisEvent::LStick(_) => GamepadAxis::LeftStick,
++                    AxisEvent::RStick(_) => GamepadAxis::RightStick,
++                };
++                Capability::Gamepad(Gamepad::Axis(axis))
++            }
++            Event::Button(button) => {
++                // X and Y follow xpad, which reports them as North and West
++                let button = match button {
++                    ButtonEvent::A(_) => GamepadButton::South,
++                    ButtonEvent::B(_) => GamepadButton::East,
++                    ButtonEvent::DPadDown(_) => GamepadButton::DPadDown,
++                    ButtonEvent::DPadLeft(_) => GamepadButton::DPadLeft,
++                    ButtonEvent::DPadRight(_) => GamepadButton::DPadRight,
++                    ButtonEvent::DPadUp(_) => GamepadButton::DPadUp,
++                    ButtonEvent::Guide(_) => GamepadButton::Guide,
++                    ButtonEvent::LB(_) => GamepadButton::LeftBumper,
++                    ButtonEvent::M1(_) => GamepadButton::RightPaddle1,
++                    ButtonEvent::M2(_) => GamepadButton::LeftPaddle1,
++                    ButtonEvent::Menu(_) => GamepadButton::Start,
++                    ButtonEvent::QuickAccess(_) => GamepadButton::QuickAccess,
++                    ButtonEvent::QuickAccess2(_) => GamepadButton::QuickAccess2,
++                    ButtonEvent::RB(_) => GamepadButton::RightBumper,
++                    ButtonEvent::ThumbL(_) => GamepadButton::LeftStick,
++                    ButtonEvent::ThumbR(_) => GamepadButton::RightStick,
++                    ButtonEvent::View(_) => GamepadButton::Select,
++                    ButtonEvent::X(_) => GamepadButton::North,
++                    ButtonEvent::Y(_) => GamepadButton::West,
++                };
++                Capability::Gamepad(Gamepad::Button(button))
++            }
++            Event::Trigger(trigger) => {
++                let trigger = match trigger {
++                    TriggerEvent::ATriggerL(_) => GamepadTrigger::LeftTrigger,
++                    TriggerEvent::ATriggerR(_) => GamepadTrigger::RightTrigger,
++                };
++                Capability::Gamepad(Gamepad::Trigger(trigger))
++            }
++        }
+     }
+ 
+     fn from_capability(capability: &Capability) -> Option<Self> {
+-        let Capability::Gamepad(Gamepad::Button(button)) = capability else {
++        let Capability::Gamepad(gamepad) = capability else {
+             return None;
+         };
+-        let event = match button {
+-            GamepadButton::Guide => ButtonEvent::Guide(Default::default()),
+-            GamepadButton::LeftPaddle1 => ButtonEvent::M2(Default::default()),
+-            GamepadButton::QuickAccess => ButtonEvent::QuickAccess(Default::default()),
+-            GamepadButton::QuickAccess2 => ButtonEvent::QuickAccess2(Default::default()),
+-            GamepadButton::RightPaddle1 => ButtonEvent::M1(Default::default()),
++        let event = match gamepad {
++            Gamepad::Axis(GamepadAxis::LeftStick) => {
++                Event::Axis(AxisEvent::LStick(Default::default()))
++            }
++            Gamepad::Axis(GamepadAxis::RightStick) => {
++                Event::Axis(AxisEvent::RStick(Default::default()))
++            }
++            Gamepad::Button(button) => Event::Button(match button {
++                GamepadButton::DPadDown => ButtonEvent::DPadDown(Default::default()),
++                GamepadButton::DPadLeft => ButtonEvent::DPadLeft(Default::default()),
++                GamepadButton::DPadRight => ButtonEvent::DPadRight(Default::default()),
++                GamepadButton::DPadUp => ButtonEvent::DPadUp(Default::default()),
++                GamepadButton::East => ButtonEvent::B(Default::default()),
++                GamepadButton::Guide => ButtonEvent::Guide(Default::default()),
++                GamepadButton::LeftBumper => ButtonEvent::LB(Default::default()),
++                GamepadButton::LeftPaddle1 => ButtonEvent::M2(Default::default()),
++                GamepadButton::LeftStick => ButtonEvent::ThumbL(Default::default()),
++                GamepadButton::North => ButtonEvent::X(Default::default()),
++                GamepadButton::QuickAccess => ButtonEvent::QuickAccess(Default::default()),
++                GamepadButton::QuickAccess2 => ButtonEvent::QuickAccess2(Default::default()),
++                GamepadButton::RightBumper => ButtonEvent::RB(Default::default()),
++                GamepadButton::RightPaddle1 => ButtonEvent::M1(Default::default()),
++                GamepadButton::RightStick => ButtonEvent::ThumbR(Default::default()),
++                GamepadButton::Select => ButtonEvent::View(Default::default()),
++                GamepadButton::South => ButtonEvent::A(Default::default()),
++                GamepadButton::Start => ButtonEvent::Menu(Default::default()),
++                GamepadButton::West => ButtonEvent::Y(Default::default()),
++                _ => return None,
++            }),
++            Gamepad::Trigger(GamepadTrigger::LeftTrigger) => {
++                Event::Trigger(TriggerEvent::ATriggerL(Default::default()))
++            }
++            Gamepad::Trigger(GamepadTrigger::RightTrigger) => {
++                Event::Trigger(TriggerEvent::ATriggerR(Default::default()))
++            }
+             _ => return None,
+         };
+-        Some(Event::Button(event))
++        Some(event)
+     }
+ }
+ 
+-/// Capabilities of the button interface
++/// Capabilities of the button interface. Standard controls are reported here
++/// only while a rear button is held.
+ pub const BUTTON_CAPABILITIES: &[Capability] = &[
++    Capability::Gamepad(Gamepad::Axis(GamepadAxis::LeftStick)),
++    Capability::Gamepad(Gamepad::Axis(GamepadAxis::RightStick)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadDown)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadLeft)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadRight)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadUp)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::East)),
+     Capability::Gamepad(Gamepad::Button(GamepadButton::Guide)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftBumper)),
+     Capability::Gamepad(Gamepad::Button(GamepadButton::LeftPaddle1)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftStick)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::North)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::QuickAccess)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::RightBumper)),
+     Capability::Gamepad(Gamepad::Button(GamepadButton::RightPaddle1)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::RightStick)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::Select)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::South)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::Start)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::West)),
++    Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::LeftTrigger)),
++    Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTrigger)),
+ ];
+ 
+ /// Capabilities of the menu interface

@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ShadowBlip/InputPlumber/main/rootfs/usr/share/inputplumber/schema/composite_device_v1.json
+# Acer Atlas image: InputPlumber#840's native source, Steam Deck output, and the ISH
+# gyro/accelerometer (present only with Acer's ISH firmware, which this image does not
+# include). Replaces the package's config of the same name.
+version: 1
+kind: CompositeDevice
+name: "Acer Atlas 8"
+
+single_source: false
+
+options:
+  auto_manage: true
+
+matches:
+  - dmi_data:
+      board_name: F900_PTG
+      sys_vendor: Acer
+
+source_devices:
+  # Gamepad (xpad: sticks, buttons, triggers, rumble)
+  - group: gamepad
+    evdev:
+      name: Generic X-Box pad
+      vendor_id: "0502"
+      product_id: "f901"
+      handler: event*
+  # Guide and Quick Access (native Acer source)
+  - group: gamepad
+    hidraw:
+      vendor_id: 0x0502
+      product_id: 0xf901
+      interface_num: 2
+  # M1 and M2 rear buttons (native Acer source)
+  - group: keyboard
+    hidraw:
+      vendor_id: 0x0502
+      product_id: 0xf901
+      interface_num: 1
+  - group: imu
+    iio:
+      name: gyro_3d
+    config:
+      imu:
+        mount_matrix:
+          x: [1, 0, 0]
+          y: [0, -1, 0]
+          z: [0, 0, 1]
+  - group: imu
+    iio:
+      name: accel_3d
+    config:
+      imu:
+        mount_matrix:
+          x: [-1, 0, 0]
+          y: [0, 1, 0]
+          z: [0, 0, -1]
+
+target_devices:
+  - deck-uhid
+  - mouse
+  - keyboard

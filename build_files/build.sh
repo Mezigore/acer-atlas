@@ -1,27 +1,97 @@
-#!/bin/bash
+#!/usr/bin/bash
+# Final stage: Bazzite Deck plus the Atlas 8 parts built in the other stages (mounted under /stage).
+set -xeuo pipefail
+# shellcheck source=/dev/null
+source /ctx/stack.env
 
-set -ouex pipefail
+S=/stage
+SHARE=/usr/share/acer-atlas
+KVER=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -printf '%f\n')
+[[ $(cat $S/kmods/KVER) == "$KVER" ]] || { echo "modules were built for another kernel"; exit 1; }
 
-# Copy the contents of system_files/ of the git repo to /
-cp -avf "/ctx/system_files"/. /
+cp -avf /ctx/system_files/. /
+mkdir -p $SHARE
 
-### Install packages
+# ---- kernel modules: updates/ comes before the kernel's own directory, so ours replace the stock ones
+install -d /usr/lib/modules/"$KVER"/updates/acer-atlas
+install -m 644 $S/kmods/*.ko /usr/lib/modules/"$KVER"/updates/acer-atlas/
+depmod -a "$KVER"
+for ko in $S/kmods/*.ko; do
+    m=$(basename "$ko" .ko)
+    modinfo -k "$KVER" -n "$m" | grep -q "/updates/acer-atlas/$m.ko" || { echo "$m does not resolve to our build"; exit 1; }
+done
 
-# Packages can be installed from any enabled yum repo on the image.
-# RPMfusion repos are available by default in ublue main images
-# List of rpmfusion packages can be found here:
-# https://mirrors.rpmfusion.org/mirrorlist?path=free/fedora/updates/43/x86_64/repoview/index.html&protocol=https&redirect=1
+# ---- InputPlumber, PowerStation, steamos-manager (same paths as the packages, so their units stay)
+install -m 755 $S/daemons/inputplumber /usr/bin/inputplumber
+install -m 755 $S/daemons/powerstation /usr/bin/powerstation
+install -m 755 $S/daemons/steamos-manager /usr/lib/steamos-manager
+rm -rf /usr/share/powerstation/platform /usr/share/steamos-manager/devices
+cp -r $S/daemons/powerstation-platform /usr/share/powerstation/platform
+cp -r $S/daemons/steamos-manager-devices /usr/share/steamos-manager/devices
 
-# this installs a package from fedora repos
-dnf5 install -y tmux
+# ---- Steam's performance overlay
+install -m 755 $S/mangoapp/mangoapp /usr/bin/mangoapp
 
-# Use a COPR Example:
-#
-# dnf5 -y copr enable ublue-os/staging
-# dnf5 -y install package
-# Disable COPRs so they don't end up enabled on the final image:
-# dnf5 -y copr disable ublue-os/staging
+# ---- Vulkan: Mesa main's Intel driver for 64-bit Vulkan; the system's Mesa stays for OpenGL, video
+# and 32-bit, and its Vulkan driver file is kept for a game that wants it (VK_DRIVER_FILES=...)
+cp -a $S/mesa/usr/lib64/acer-atlas /usr/lib64/
+install -d $SHARE/vulkan
+cp /usr/share/vulkan/icd.d/intel_icd.x86_64.json $SHARE/vulkan/intel_icd.stock.x86_64.json
+install -m 644 $S/mesa/usr/share/acer-atlas/mesa-main/vulkan/icd.d/intel_icd.x86_64.json \
+    /usr/share/vulkan/icd.d/intel_icd.x86_64.json
+grep -q /usr/lib64/acer-atlas/mesa-main/libvulkan_intel.so /usr/share/vulkan/icd.d/intel_icd.x86_64.json
 
-#### Example for enabling a System Unit File
+# ---- Decky Loader and plugins, set up for the user at boot (acer-atlas-decky.service)
+install -d $SHARE/decky
+cp -a $S/decky/PluginLoader $S/decky/VERSION $S/decky/plugins $SHARE/decky/
 
-systemctl enable podman.socket
+# ---- bazzite#6565: Bazzite's hardware setup treats the Atlas 8 as a handheld (PowerStation on,
+# TuneD and thermald off). Version bumps as in the pull request, so the setup runs again after a
+# switch to this image (and again after a switch back).
+HW=/usr/libexec/hwsupport/powerstation-hardware
+if ! grep -q 'Predator PA08-I51' $HW; then
+    python3 - "$HW" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+anchor = 'board_vendor_lc="${BOARD_VENDOR,,}"\n'
+assert s.count(anchor) == 1, "powerstation-hardware changed: update the bazzite#6565 step"
+block = ('\n# Acer Predator Atlas 8\n'
+         'if [[ "$sys_vendor_lc" == "acer" && "$PRODUCT_NAME" == "Predator PA08-I51" ]]; then\n'
+         '\texit 0\nfi\n')
+open(p, "w").write(s.replace(anchor, anchor + block))
+EOF
+    bash -n $HW
+    sed -Ei 's/^HWS_VER=([0-9]+)$/echo "HWS_VER=$((\1 + 1))"/e' /usr/libexec/bazzite-hardware-setup
+    sed -Ei 's/^USER_SETUP_VER=([0-9]+)$/echo "USER_SETUP_VER=$((\1 + 1))"/e' /usr/libexec/bazzite-user-setup
+    grep -E '^(HWS_VER|USER_SETUP_VER)=' /usr/libexec/bazzite-hardware-setup /usr/libexec/bazzite-user-setup
+fi
+
+systemctl enable acer-atlas-boot.service acer-atlas-charging-log.service acer-atlas-decky.service
+
+# ---- what this image is
+{
+    echo "image: Acer Atlas (Bazzite/SteamOS) $(date -u +%Y%m%d), on $(jq -r '."image-name" + ":" + ."image-branch" + " " + .version' /usr/share/ublue-os/image-info.json)"
+    echo "kernel: $KVER"
+    cat $S/kmods/modules.txt
+    cat $S/daemons/sources.txt
+    echo "mangoapp: MangoHud ${MANGOHUD_BASE:0:12} + $(find /ctx/patches/mangohud -name '*.patch' | wc -l) patches"
+    cat $S/mangoapp/sources.txt
+    cat $S/mesa/sources.txt
+    cat $S/decky/sources.txt
+} >$SHARE/manifest.txt
+cat $SHARE/manifest.txt
+
+# ---- initramfs: ucsi_acpi is in it, so it is built again with our module (Bazzite's own command)
+grep -q '^ucsi_acpi: built' $S/kmods/modules.txt && {
+    OS_RELEASE=/usr/lib/os-release
+    TMP_OS_RELEASE=$(mktemp)
+    cp $OS_RELEASE "$TMP_OS_RELEASE"
+    sed -Ei -e '/^((OSTREE_)?(IMAGE_)?VERSION|PRETTY_NAME|BUILD_ID|BOOTLOADER_NAME|IMAGE_ID)=/d' $OS_RELEASE
+    DRACUT_NO_XATTR=1 /usr/bin/dracut --no-hostonly --kver "$KVER" --reproducible -v --add fido2 \
+        -f "/usr/lib/modules/$KVER/initramfs.img"
+    cp "$TMP_OS_RELEASE" $OS_RELEASE
+    rm "$TMP_OS_RELEASE"
+    chmod 0600 "/usr/lib/modules/$KVER/initramfs.img"
+}
+true

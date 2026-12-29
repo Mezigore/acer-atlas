@@ -1,0 +1,413 @@
+#!/bin/bash
+# Acer's battery calibration on the Atlas 8, started and watched from Linux.
+# Needs the acer-wmi-battery driver with the draft calibration patch (local, unsent;
+# patches/kernel/): /sys/class/power_supply/BAT1/charge_behaviour then offers "auto"
+# and "force-discharge"; writing force-discharge starts the firmware's calibration,
+# auto cancels it, and reading shows [force-discharge] while the firmware's
+# calibration bit is set. Part of the Acer Atlas image (/usr/bin/atlas-calibrate-battery).
+#
+#   sudo atlas-calibrate-battery start [--fast]  start it (charger in, behaviour auto);
+#                                        --fast: a CPU load holds the drain near C/5 (~0.95 A)
+#   atlas-calibrate-battery status        unit, battery snapshot, newest log, drop-in
+#   sudo atlas-calibrate-battery cancel   stop it safely and clean up
+#   atlas-calibrate-battery run           internal: what the unit runs
+#
+# start refuses unless this is a Predator PA08-I51 with the patched driver, the
+# charger is in and no calibration runs. It writes a UPower drop-in (keeps UPower
+# from shutting down at 2 % while the firmware drains on the charger) and starts the
+# unit atlas-calibrate-battery under a block-mode sleep inhibitor (Steam suspends
+# the Atlas when it thinks it runs on battery).
+# The unit saves charge_types, sets Standard (no limit), writes force-discharge and
+# logs a line every 30 s to /var/log/atlas-calibrate-battery/<UTC time>.log. The
+# firmware drains on the charger, may cut AC for 10-33 s, and then charges; the
+# unit writes nothing after the calibration bit clears. It finishes when the
+# behaviour is auto, the charger is in and the battery has been full for 10 minutes,
+# and cancels itself if the charger is out for 180 s or after 36 h.
+# Cancel and every exit path: if the bit is still set, wait up to 120 s for AC (a
+# cancel written during a firmware charger cut left the charger off until a replug,
+# 2026-12-16), write auto, restore charge_types, remove the UPower drop-in.
+# Keep the charger in; the full cycle may take a night.
+#
+# The firmware cycle runs by itself and the charger can be cut for seconds. Read-only: status.
+set -u
+
+BAT=/sys/class/power_supply/BAT1
+AC=/sys/class/power_supply/ACAD
+UNIT=atlas-calibrate-battery
+INSTALLED=/usr/bin/atlas-calibrate-battery
+STATE=/run/atlas-calibrate-battery
+LOGDIR=/var/log/atlas-calibrate-battery
+DROPIN=/etc/UPower/UPower.conf.d/90-atlas-calibrate-battery.conf
+LOGFILE=""
+CLEANED=0
+REASON="Calibration ended."
+FAST=0
+# Fast mode holds the drain near C/5 (5.13 Ah pack: about 0.95 A, 14-15 W), the rate
+# fuel-gauge vendors suggest for learning (C/10-C/5); idle is about C/14 (18 h).
+FAST_TARGET_UA=950000
+FAST_BAND_UA=120000
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+log() {
+    local line
+    line="$(ts) $*"
+    echo "$line"
+    [[ -n $LOGFILE ]] && echo "$line" >> "$LOGFILE"
+    return 0
+}
+need_root() { [[ $EUID -eq 0 ]] || { echo "Run with sudo" >&2; exit 1; }; }
+rd() { cat "$1" 2>/dev/null || echo "-"; }
+sel() { # the [selected] word of a sysfs choice file
+    sed -n 's/.*\[\(.*\)\].*/\1/p' "$1" 2>/dev/null
+}
+behaviour() { sel $BAT/charge_behaviour; }
+ac_online() { rd $AC/online; }
+newest_log() { ls -1t $LOGDIR/*.log 2>/dev/null | head -n 1; }
+unit_active() { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet $UNIT.service; }
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+
+snapshot() {
+    local f line
+    line="ac=$(ac_online) status=$(rd $BAT/status) capacity=$(rd $BAT/capacity)"
+    line+=" current_now=$(rd $BAT/current_now) voltage_now=$(rd $BAT/voltage_now)"
+    for f in charge_now charge_full energy_now energy_full; do
+        [[ -e $BAT/$f ]] && line+=" $f=$(rd $BAT/$f)"
+    done
+    line+=" behaviour=$(behaviour) charge_types=$(sel $BAT/charge_types)"
+    echo "$line"
+}
+
+notify_users() { # best effort: a desktop notification for every user with a session bus
+    local bus uid user
+    for bus in /run/user/*/bus; do
+        [[ -S $bus ]] || continue
+        uid=${bus#/run/user/}
+        uid=${uid%/bus}
+        user=$(id -nu "$uid" 2>/dev/null) || continue
+        runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+            notify-send -a "Battery calibration" -i battery "Battery calibration" "$1" >/dev/null 2>&1 || true
+    done
+}
+
+upower_restart() { systemctl try-restart upower.service >/dev/null 2>&1 || true; }
+
+remove_dropin() {
+    if [[ -e $DROPIN ]]; then
+        rm -f $DROPIN
+        upower_restart
+        log "UPower drop-in removed"
+    fi
+}
+
+load_workers() { cat $STATE/load.n 2>/dev/null || echo 0; }
+
+load_set() { # number of stress-ng CPU workers (0 = none)
+    local n=$1 pid
+    if [[ -f $STATE/load.pid ]]; then
+        pid=$(cat $STATE/load.pid)
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        rm -f $STATE/load.pid
+    fi
+    echo "$n" > $STATE/load.n
+    if (( n > 0 )); then
+        mkdir -p $STATE
+        # a unit runs in / (read-only on Bazzite): stress-ng needs a writable temp path
+        stress-ng --cpu "$n" --cpu-method matrixprod --temp-path $STATE --quiet >/dev/null 2>&1 &
+        echo $! > $STATE/load.pid
+    fi
+}
+
+load_adjust() { # fast mode, draining: steer the discharge current to the target
+    local cur n max
+    cur=$(rd $BAT/current_now)
+    [[ $cur =~ ^[0-9]+$ ]] || return 0
+    n=$(load_workers)
+    max=$(nproc)
+    if (( cur < FAST_TARGET_UA - FAST_BAND_UA && n < max )); then
+        load_set $((n + 1))
+        log "LOAD: ${cur} uA below target ${FAST_TARGET_UA}: $((n + 1)) workers"
+    elif (( cur > FAST_TARGET_UA + FAST_BAND_UA && n > 1 )) ||
+         (( cur > FAST_TARGET_UA + 3 * FAST_BAND_UA && n == 1 )); then
+        # keep the last worker unless the drain is clearly too high: dropping it swings
+        # the drain between 0.3 and 1.0 A and the EC stops and restarts the fans (2026-12-17)
+        load_set $((n - 1))
+        log "LOAD: ${cur} uA above target ${FAST_TARGET_UA}: $((n - 1)) workers"
+    fi
+}
+
+load_off() {
+    if [[ -f $STATE/load.pid || -f $STATE/load.n ]]; then
+        load_set 0
+        rm -f $STATE/load.n
+        log "LOAD: off"
+    fi
+    return 0
+}
+
+cleanup() { # idempotent; safe to call from a trap, from run or from cancel
+    [[ $CLEANED -eq 1 ]] && return 0
+    CLEANED=1
+    trap '' TERM INT HUP
+    local waited=0 saved
+    log "CLEANUP: start: $(snapshot)"
+    load_off
+    if [[ "$(behaviour)" == force-discharge ]]; then
+        if [[ "$(ac_online)" != 1 ]]; then
+            log "CLEANUP: ACAD=0, waiting up to 120 s for the charger before cancelling"
+            while [[ "$(ac_online)" != 1 ]] && (( waited < 120 )); do
+                sleep 2
+                waited=$((waited + 2))
+            done
+            log "CLEANUP: waited ${waited} s, ACAD=$(ac_online)"
+        fi
+        if echo auto > $BAT/charge_behaviour; then
+            log "CLEANUP: wrote auto, behaviour now $(behaviour)"
+        else
+            log "CLEANUP: writing auto to charge_behaviour FAILED"
+        fi
+    fi
+    if [[ -f $STATE/charge_types ]]; then
+        saved=$(cat $STATE/charge_types)
+        if [[ -n $saved && "$(sel $BAT/charge_types)" != "$saved" ]]; then
+            if echo "$saved" > $BAT/charge_types; then
+                log "CLEANUP: charge_types restored to $saved"
+            else
+                log "CLEANUP: restoring charge_types $saved FAILED"
+            fi
+        fi
+        rm -f $STATE/charge_types
+    fi
+    rmdir $STATE 2>/dev/null || true
+    remove_dropin
+    log "CLEANUP: done: $(snapshot)"
+    notify_users "$REASON Battery: $(rd $BAT/capacity) %, $(rd $BAT/status)."
+}
+
+cmd_start() { # [--fast]
+    need_root
+    local fast=""
+    [[ ${1:-} == --fast ]] && fast=--fast
+    local product
+    product=$(cat /sys/class/dmi/id/product_name 2>/dev/null)
+    [[ "$product" == "Predator PA08-I51" ]] || { echo "Not an Atlas 8 (product name: ${product:-unknown})" >&2; exit 1; }
+    [[ -e $BAT/charge_behaviour ]] && grep -q force-discharge $BAT/charge_behaviour \
+        || { echo "$BAT/charge_behaviour does not offer force-discharge: acer-wmi-battery without the calibration patch" >&2; exit 1; }
+    [[ "$(ac_online)" == 1 ]] || { echo "The charger is not in (ACAD online is not 1)" >&2; exit 1; }
+    [[ "$(behaviour)" == auto ]] || { echo "charge_behaviour is $(behaviour), not auto: a calibration may be running (see status)" >&2; exit 1; }
+    ! unit_active || { echo "$UNIT is already running (see status)" >&2; exit 1; }
+    [[ -x $INSTALLED ]] || { echo "$INSTALLED missing" >&2; exit 1; }
+
+    mkdir -p "$(dirname $DROPIN)"
+    cat > $DROPIN <<EOF
+# Written by atlas-calibrate-battery for the duration of a battery calibration
+# and removed when it ends or is cancelled (sudo atlas-calibrate-battery cancel).
+[UPower]
+AllowRiskyCriticalPowerAction=true
+ExpectBatteryRecalibration=true
+EOF
+    restorecon $DROPIN 2>/dev/null || true
+    upower_restart
+    if ! systemd-run --unit=$UNIT --collect -p TimeoutStopSec=300 \
+            --description="Atlas 8 battery calibration" \
+            /usr/bin/systemd-inhibit --what=sleep:idle:handle-lid-switch --mode=block \
+            --who="Atlas battery calibration" \
+            --why="Battery calibration running; cancel with: sudo atlas-calibrate-battery cancel" \
+            $INSTALLED run $fast; then
+        echo "systemd-run failed" >&2
+        remove_dropin
+        exit 1
+    fi
+    sleep 3
+    if ! unit_active; then
+        echo "$UNIT stopped at once; journalctl -u $UNIT shows why:" >&2
+        journalctl -u $UNIT.service -n 15 --no-pager >&2
+        remove_dropin
+        exit 1
+    fi
+    echo "Calibration started: $(snapshot)"
+    if [[ -n $fast ]]; then
+        echo "Fast mode: while the firmware drains, a CPU load holds the drain near $((FAST_TARGET_UA / 1000)) mA (C/5, about 5 h instead of 18 h idle)."
+    else
+        echo "Keep the charger in; idle, the drain takes about 18 h (add --fast, or play a game, to shorten it)."
+    fi
+    echo "  check:  atlas-calibrate-battery status"
+    echo "  log:    $LOGDIR/ (one file per run)"
+    echo "  cancel: sudo atlas-calibrate-battery cancel"
+}
+
+on_signal() {
+    log "received $1: cancelling"
+    REASON="Calibration cancelled."
+    exit 0
+}
+
+cmd_run() { # inside the unit; --fast adds a load while the firmware drains
+    need_root
+    [[ ${1:-} == --fast ]] && FAST=1
+    mkdir -p $LOGDIR $STATE
+    LOGFILE=$LOGDIR/$(date -u +%Y%m%dT%H%M%SZ).log
+    trap 'on_signal TERM' TERM
+    trap 'on_signal INT' INT
+    trap 'on_signal HUP' HUP
+    trap cleanup EXIT
+    log "RUN: start: $(snapshot)"
+
+    local saved
+    saved=$(sel $BAT/charge_types)
+    [[ -n $saved ]] && echo "$saved" > $STATE/charge_types
+    if [[ -n $saved && "$saved" != Standard ]]; then
+        echo Standard > $BAT/charge_types || { log "RUN: could not set charge_types Standard"; exit 1; }
+        [[ "$(sel $BAT/charge_types)" == Standard ]] || { log "RUN: charge_types did not read back Standard"; exit 1; }
+        log "RUN: charge_types $saved -> Standard (saved in $STATE/charge_types)"
+    fi
+    echo force-discharge > $BAT/charge_behaviour || { log "RUN: writing force-discharge failed"; exit 1; }
+    [[ "$(behaviour)" == force-discharge ]] || { log "RUN: behaviour reads $(behaviour) after the write, not force-discharge"; exit 1; }
+
+    local t0 now phase="" newphase beh ac st cap full_since=0 ac0_since=0 note v vhist=() vdrop=0
+    local q qhist=() qdrop=0 stuck_note=0
+    t0=$(date +%s)
+    while :; do
+        now=$(date +%s)
+        beh=$(behaviour)
+        ac=$(ac_online)
+        st=$(rd $BAT/status)
+        cap=$(rd $BAT/capacity)
+        # The firmware keeps the calibration bit set while it drains and while it charges
+        # back up (seen 2026-12-17: 18 h drain to 4 %, then 5.5 A charging, bit still set).
+        # "Full" can mean either: the charger topping the pack off (voltage flat, seen
+        # 2026-12-17 19:49) or a real drain before the gauge moves (voltage falling, seen
+        # 2026-12-16 23:02-23:49). The voltage drop over the last 5 minutes decides.
+        v=$(rd $BAT/voltage_now)
+        if [[ $v =~ ^[0-9]+$ ]]; then
+            vhist+=("$v")
+            (( ${#vhist[@]} > 11 )) && vhist=("${vhist[@]:1}")
+            vdrop=$(( vhist[0] - v ))
+        fi
+        # Charger present but the pack keeps losing charge after the calibration ended:
+        # the firmware left the charger disconnected (2026-12-18: "Charging" was reported
+        # while the pack ran flat and the Atlas lost power at 0 %). Only a replug fixed it
+        # before, so warn loudly; current_now has no sign and status cannot be trusted here.
+        q=$(rd $BAT/charge_now)
+        if [[ $q =~ ^[0-9]+$ ]]; then
+            qhist+=("$q")
+            (( ${#qhist[@]} > 7 )) && qhist=("${qhist[@]:1}")
+            qdrop=$(( qhist[0] - q ))
+        fi
+        if [[ $beh != force-discharge && $ac == 1 ]] && (( ${#qhist[@]} >= 7 && qdrop >= 40000 )); then
+            if (( now - stuck_note >= 600 )); then
+                stuck_note=$now
+                log "ALERT: charger present but the battery lost ${qdrop} uAh in 3 min (capacity $cap %): the firmware has not reconnected the charger; unplug and replug it"
+                notify_users "The charger is plugged in but the battery is draining (${cap} %). Unplug the charger and plug it back in."
+            fi
+        fi
+        if [[ $beh == force-discharge ]]; then
+            if [[ $st == Charging ]]; then
+                newphase=charging
+            elif [[ $st == Discharging ]] || (( ${#vhist[@]} >= 11 && vdrop >= 40000 )); then
+                newphase=draining
+            else
+                newphase=topping
+            fi
+        else
+            newphase=ended
+        fi
+        if [[ $newphase != "$phase" ]]; then
+            case $newphase in
+                draining) note="the firmware drains the battery on the charger" ;;
+                charging) note="the firmware charges the battery to 100 % (before or after the drain; calibration on)" ;;
+                topping) note="the battery reads full and the voltage is flat: the charger finishes the charge before the drain" ;;
+                *) note="calibration bit clear (behaviour $beh): the firmware ended it; logging only" ;;
+            esac
+            log "PHASE ${newphase}: ${note} after $((now - t0)) s"
+            phase=$newphase
+            [[ $phase == draining ]] || load_off
+        fi
+        if [[ $FAST -eq 1 && $phase == draining ]]; then load_adjust; fi
+        log "$(snapshot) phase=$phase elapsed=$((now - t0))"
+
+        if [[ $ac == 1 ]]; then
+            ac0_since=0
+        else
+            [[ $ac0_since -eq 0 ]] && { ac0_since=$now; log "MARK: ACAD=$ac (charger out or cut by the firmware)"; }
+            if (( now - ac0_since >= 180 )); then
+                log "ABORT: ACAD not 1 for 180 s (charger unplugged); cancelling safely"
+                REASON="Calibration stopped: the charger was unplugged for 3 minutes."
+                exit 1
+            fi
+        fi
+
+        if [[ $beh == auto && $ac == 1 && ( $st == Full || ( $cap == 100 && $st == "Not charging" ) ) ]]; then
+            if [[ $full_since -eq 0 ]]; then
+                full_since=$now
+                log "MARK: full on the charger with behaviour auto; finishing after 600 s of it"
+            fi
+            if (( now - full_since >= 600 )); then
+                log "FINISHED: full on the charger for 600 s with behaviour auto, ${phase:+phase $phase, }$((now - t0)) s since the start"
+                REASON="Calibration finished."
+                exit 0
+            fi
+        elif [[ $full_since -ne 0 ]]; then
+            full_since=0
+            log "MARK: full condition lost"
+        fi
+
+        if (( now - t0 >= 129600 )); then
+            log "ABORT: 36 h since the start; cancelling safely"
+            REASON="Calibration stopped after 36 hours."
+            exit 1
+        fi
+        sleep 30 &
+        wait $!
+    done
+}
+
+cmd_cancel() {
+    need_root
+    if unit_active; then
+        echo "Stopping $UNIT (cleanup can wait up to 2 minutes for the charger)..."
+        systemctl stop $UNIT.service
+    elif [[ "$(behaviour)" == force-discharge || -e $DROPIN ]]; then
+        echo "$UNIT is not running, but the calibration bit or the UPower drop-in is left: cleaning up"
+        REASON="Calibration cancelled."
+        LOGFILE=$(newest_log)
+        cleanup
+    else
+        echo "Nothing to cancel"
+        return 0
+    fi
+    echo "Now: $(snapshot)"
+}
+
+cmd_status() {
+    local l rc=0
+    if [[ ! -d $BAT ]]; then
+        echo "No $BAT: not an Atlas 8" >&2
+        rc=1
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo "unit $UNIT: unknown (no systemctl)"
+    elif unit_active; then
+        echo "unit $UNIT: active"
+    else
+        echo "unit $UNIT: not active"
+    fi
+    echo "now: $(snapshot)"
+    if [[ -e $DROPIN ]]; then echo "UPower drop-in: present ($DROPIN)"; else echo "UPower drop-in: absent"; fi
+    l=$(newest_log)
+    if [[ -n $l ]]; then
+        echo "newest log: $l"
+        tail -n 8 "$l"
+    else
+        echo "newest log: none in $LOGDIR"
+    fi
+    return $rc
+}
+
+case "${1:-}" in
+    start) cmd_start "${2:-}" ;;
+    run) cmd_run "${2:-}" ;;
+    cancel) cmd_cancel ;;
+    status) cmd_status ;;
+    *) usage; [[ -z ${1:-} || $1 == help || $1 == -h || $1 == --help ]] || exit 1 ;;
+esac

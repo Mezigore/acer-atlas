@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:52:31 +0000
+Subject: [PATCH 2/2] fix(dmi): add the Acer Predator Atlas 8
+
+Add the Acer Predator Atlas 8, which reports the DMI product name
+"Predator PA08-I51".
+
+TDP range, in dmi_overrides_apu_database.toml: 10-35 W, max_boost 25.
+The lower limit matches the manual range in Acer's PredatorSense. The
+firmware sustains at most 35 W in its Balanced mode whatever PL1 is set
+to: with PL1/PL2 at 40/65 W the package held 35.0 W under full CPU load,
+and only Turbo holds 40 W. Windows with Acer's software gives games no
+more: in Cyberpunk 2077's benchmark the package settled at 34.9 W in
+Turbo and 29.7 W in Balanced, on AC and on battery. The firmware's
+default limits keep PL2 at PL1 + 25 W (40/65 W), hence max_boost 25.
+
+Platform profile, in platform_profile_overrides.toml: the hid-acer-ec
+driver exposes the firmware's Quiet, Balanced and Turbo modes as the
+platform profile device "acer-ec". Use quiet up to 30 W and balanced up
+to 35 W. Turbo is left out: with the TDP limited to 35 W Balanced
+covers the top of the range, while Turbo only adds faster fans at the
+same power and starts them at idle temperatures, so the fans cycled on
+an idle desktop.
+
+Verified on the device (Bazzite Deck 45, kernel 7.3.9-ogc2.1, with the
+hid-acer-ec driver as posted to linux-input): setting the TDP over DBus
+to 15, 33, 35, 31, 30, 20 and 10 W selected quiet, balanced, balanced,
+balanced, quiet, quiet and quiet, and set PL1 to the value and PL2 to
+PL1 + 25 W on both RAPL interfaces. Earlier, on 7.3.6-ogc4.1, a 10 W
+limit held package power at 8-10 W under sustained load.
+
+The PA08-I51 ships with Arc G3 or Arc G3 Extreme under the same DMI
+product name; only the G3 Extreme was tested.
+
+The entries were drafted with an LLM from these measurements, then
+reviewed.
+
+Assisted-by: LLM
+---
+ .../platform/dmi_overrides_apu_database.toml  |  7 +++++++
+ .../platform/platform_profile_overrides.toml  | 20 +++++++++----------
+ 2 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/rootfs/usr/share/powerstation/platform/dmi_overrides_apu_database.toml b/rootfs/usr/share/powerstation/platform/dmi_overrides_apu_database.toml
+index 274862d..e37d75a 100644
+--- a/rootfs/usr/share/powerstation/platform/dmi_overrides_apu_database.toml
++++ b/rootfs/usr/share/powerstation/platform/dmi_overrides_apu_database.toml
+@@ -61,6 +61,13 @@ min_tdp = 5.0
+ max_tdp = 28.0
+ max_boost = 0.0
+ 
++# Acer
++[[models]]
++model_name = "Predator PA08-I51"
++min_tdp = 10.0
++max_tdp = 35.0
++max_boost = 25.0
++
+ # ASUS
+ [[models]]
+ model_name = "ROG Ally RC71L_RC71L"
+diff --git a/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml b/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml
+index 143163c..3777f4c 100644
+--- a/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml
++++ b/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml
+@@ -1,12 +1,12 @@
+ # Platform profile to select from the requested TDP. The model is matched like
+ # the other databases. Every entry names a device in /sys/class/platform-profile
+-# and, in ascending order of TDP, the profile to use up to each max_tdp:
+-#
+-# [[models]]
+-# model_name = "Example Model"
+-# device = "example-device"
+-# profiles = [
+-#     { max_tdp = 15.0, profile = "quiet" },
+-#     { max_tdp = 30.0, profile = "balanced" },
+-# ]
+-models = []
++# and, in ascending order of TDP, the profile to use up to each max_tdp.
++
++# Acer
++[[models]]
++model_name = "Predator PA08-I51"
++device = "acer-ec"
++profiles = [
++    { max_tdp = 30.0, profile = "quiet" },
++    { max_tdp = 35.0, profile = "balanced" },
++]

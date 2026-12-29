@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Read Atlas controller settings (--status), save tilt on/off (--tilt), or run a hotkey/tilt (--trial) or DInput trial (--dinput).
+
+Status reads the XInput controller's mode, rear-key mappings and tilt settings.
+The hotkey trial journals the original mode and tilt bytes, selects Combination
+(System Hotkeys) and clears the tilt enable bit in RAM only (command 0x21, never
+the 0x22 save), reading both back; --restore puts the journaled values back.
+The trial reads the current mode with Acer's vendor query, journals it, selects
+DInput (gamepad mode 2) while keeping the rear-key mode, records all reports from
+the re-enumerated 0502:F90A controller during a prompted button sequence, then
+selects the original mode again and verifies it. Only mode command 0x24 and query
+0x26 are sent during the trial. Status sends only queries 0x26 and 0x04.
+
+Run with sudo. Recovery after an interruption: sudo python3 probe-controller-modes.py --restore
+Protocol source: LibHandheld (MIT), AcerControllerTransport.cs / OEM_INPUT_AND_DISABLE.md.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import pwd
+import select
+import signal
+import time
+
+VENDOR = '00000502'
+XINPUT_PID, DINPUT_PID = '0000F901', '0000F90A'
+SUPPORTED_RELEASES = ('0100', '0105')
+# Command collections: XInput FFA0:0001, DInput FFF0:0040; both use output 0F / input 10.
+COMMAND_USAGE = {XINPUT_PID: b'\x06\xa0\xff\x09\x01', DINPUT_PID: b'\x06\xf0\xff\x09\x40'}
+GAMEPAD_MODES = {0: 'Offline', 1: 'XInput', 2: 'DInput', 3: 'Special', 4: 'Desktop', 5: 'BIOS', 6: 'Testing'}
+REAR_MODES = {0: 'Macro', 1: 'Combination (System Hotkeys)', 2: 'Disabled'}
+SENSOR_OFFSET, SENSOR_SIZE = 0x29, 10
+STEPS = [
+    (5, "Don't touch anything (baseline)"),
+    (6, 'TAP the LEFT menu button once'),
+    (8, 'HOLD the LEFT menu button ~4 s, then release'),
+    (6, 'TAP the RIGHT menu button once'),
+    (8, 'HOLD the RIGHT menu button ~4 s, then release'),
+    (5, 'Press and release M1 (rear right)'),
+    (5, 'Press and release M2 (rear left)'),
+    (5, 'Press and release A'),
+]
+
+
+def hid_nodes(pid):
+    """Atlas hidraw nodes for one USB product, with interface, release and descriptor."""
+    nodes = []
+    for node in sorted(Path('/sys/class/hidraw').glob('hidraw*')):
+        device = (node/'device').resolve()
+        fields = dict(line.split('=', 1) for line in (device/'uevent').read_text().splitlines() if '=' in line)
+        if fields.get('HID_ID') != f'0003:{VENDOR}:{pid}':
+            continue
+        interface = next((p for p in device.parents if (p/'bInterfaceNumber').exists()), None)
+        if interface is None:
+            continue
+        nodes.append({'path': '/dev/'+node.name,
+                      'interface': int((interface/'bInterfaceNumber').read_text(), 16),
+                      'release': (interface.parent/'bcdDevice').read_text().strip(),
+                      'descriptor': (device/'report_descriptor').read_bytes()})
+    return nodes
+
+
+def command_node(pid, timeout=0.0):
+    deadline = time.monotonic()+timeout
+    while True:
+        matches = [n for n in hid_nodes(pid)
+                   if COMMAND_USAGE[pid] in n['descriptor'] and b'\x85\x0f' in n['descriptor']]
+        if len(matches) == 1:
+            if matches[0]['release'] not in SUPPORTED_RELEASES:
+                raise SystemExit(f"Untested controller release {matches[0]['release']}; nothing sent.")
+            return matches[0]
+        if len(matches) > 1:
+            raise SystemExit('Ambiguous command interface; nothing sent.')
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.1)
+
+
+def packet(command, args=()):
+    return (b'\x0f\x00\x00\x3c' + bytes([command]) + bytes(args)).ljust(64, b'\0')
+
+
+def query(path, request, expected):
+    # A fresh hidraw fd has its own empty queue. InputPlumber keeps its copy of every report.
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        if os.write(fd, request) != len(request):
+            raise OSError('Incomplete controller query.')
+        deadline = time.monotonic()+1.0
+        while (remaining := deadline-time.monotonic()) > 0:
+            if not select.select([fd], [], [], remaining)[0]:
+                break
+            reply = os.read(fd, 256)
+            if not reply:
+                raise OSError('Controller disconnected during query.')
+            if len(reply) == 64 and reply.startswith(b'\x10\x00\x00\x3c' + expected):
+                return reply
+    finally:
+        os.close(fd)
+    raise TimeoutError(f'No matching controller reply (expected {expected.hex(" ")}).')
+
+
+def read_mode(path):
+    reply = query(path, packet(0x26), b'\x27')
+    gamepad, rear = reply[5:7]
+    if gamepad not in GAMEPAD_MODES or rear not in REAR_MODES:
+        raise SystemExit(f'Unknown controller mode: gamepad {gamepad}, rear keys {rear}.')
+    return gamepad, rear
+
+
+def read_profile(path, offset, size):
+    # ReadProfile selects profile 0; the reply identifies RAM profile 1 and echoes the range.
+    span = offset.to_bytes(2, 'big') + bytes([size])
+    reply = query(path, packet(0x04, b'\x00' + span), b'\x05\x01' + span)
+    return reply[9:9+size]
+
+
+def write_profile(path, offset, data):
+    """RAM write (command 0x21, profile 1), then verify by reading it back. Never saves (0x22)."""
+    request = packet(0x21, b'\x01' + offset.to_bytes(2, 'big') + bytes([len(data)]) + data)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        if os.write(fd, request) != len(request):
+            raise OSError('Incomplete profile write.')
+    finally:
+        os.close(fd)
+    time.sleep(0.1)
+    if read_profile(path, offset, len(data)) != data:
+        raise SystemExit(f'Profile at 0x{offset:x} did not read back as written. Run --restore.')
+
+
+def set_tilt(enabled):
+    """Set only the tilt enable bit, verify it in RAM, then save the profile (0x22) and verify again."""
+    node = command_node(XINPUT_PID)
+    if node is None or node['interface'] != 1:
+        raise SystemExit('No supported 0502:f901 interface 1 command collection; nothing changed.')
+    path = node['path']
+    if read_mode(path)[0] != 1:
+        raise SystemExit('Expected XInput mode; nothing changed.')
+    before = read_profile(path, SENSOR_OFFSET, SENSOR_SIZE)
+    print(f'Before: {before.hex(" ")} ({sensor_settings(before)})', flush=True)
+    after = bytes([before[0] | 1 if enabled else before[0] & 0xFE]) + before[1:]
+    if after == before:
+        print('Already set; nothing written.')
+        return
+    write_profile(path, SENSOR_OFFSET, after)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        if os.write(fd, packet(0x22)) != 64:
+            raise OSError('Incomplete save command.')
+    finally:
+        os.close(fd)
+    time.sleep(0.5)
+    saved = read_profile(path, SENSOR_OFFSET, SENSOR_SIZE)
+    if saved != after:
+        raise SystemExit(f'After the save the tilt bytes read {saved.hex(" ")}, expected {after.hex(" ")}.')
+    print(f'Saved: {saved.hex(" ")} ({sensor_settings(saved)})', flush=True)
+
+
+def sensor_settings(data):
+    flags, switch, key, sensitivity = data[:4]
+    stick = {0: 'left stick', 1: 'right stick'}.get(data[9], f'unknown stick {data[9]}')
+    output = 'mouse' if flags & 0x04 else stick
+    gate = {0: f'button 0x{key:02x}', 1: 'always'}.get(switch, f'unknown switch {switch}')
+    return (f'{"on" if flags & 1 else "off"}; configured output: {output}; activation: {gate}; '
+            f'press-to-enable={bool(flags & 2)}, toggle={bool(flags & 0x80)}; sensitivity={sensitivity}')
+
+
+def show_status():
+    node = command_node(XINPUT_PID)
+    if node is None or node['interface'] != 1:
+        raise SystemExit('No supported 0502:f901 interface 1 command collection; nothing sent.')
+    path = node['path']
+    print(f"0502:f901 USB release {node['release']}, interface 1 ({path})")
+    gamepad, rear = read_mode(path)
+    print(f'Gamepad: {GAMEPAD_MODES[gamepad]} ({gamepad}); M-keys: {REAR_MODES[rear]} ({rear})')
+    if gamepad != 1:
+        raise SystemExit('Controller is not in XInput mode; profile not queried.')
+    for label, offset, size in [('Tilt', 0x29, 10), ('M1 (right)', 0xba, 8), ('M2 (left)', 0x163, 8)]:
+        data = read_profile(path, offset, size)
+        if offset == 0x29:
+            print(f'{label}: {sensor_settings(data)}')
+        else:
+            # Read just the key header; the following user macro is not part of this diagnostic.
+            print(f'{label}: RAM mapping index={data[0]}, flags=0x{data[1]:02x}, '
+                  f'turbo speed={data[2]}, target IDs={data[3:].hex(" ")}')
+
+
+def write_mode(path, gamepad, rear):
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.write(fd, packet(0x24, (gamepad, rear)))
+    finally:
+        os.close(fd)
+    time.sleep(0.02)
+
+
+def select_mode(gamepad, rear):
+    """Send one mode command from whichever topology is present and verify the result."""
+    current_pid = XINPUT_PID if command_node(XINPUT_PID) else DINPUT_PID
+    node = command_node(current_pid)
+    if node is None:
+        raise SystemExit('No Atlas command interface found.')
+    target_pid = DINPUT_PID if gamepad == 2 else XINPUT_PID
+    write_mode(node['path'], gamepad, rear)
+    # The write is not repeated: wait for re-enumeration, then verify by query.
+    target = command_node(target_pid, timeout=8.0)
+    if target is None:
+        raise SystemExit(f'Mode command sent, but {target_pid[-4:]} did not appear. Run --restore.')
+    time.sleep(0.5)
+    mode = read_mode(target['path'])
+    if mode != (gamepad, rear):
+        raise SystemExit(f'Controller reports {mode}, expected {(gamepad, rear)}. Run --restore.')
+    return target
+
+
+def owner_paths():
+    uid = int(os.environ.get('SUDO_UID', os.getuid()))
+    gid = int(os.environ.get('SUDO_GID', os.getgid()))
+    directory = Path(pwd.getpwuid(uid).pw_dir)/'atlas-diagnostics'
+    if not directory.exists():
+        directory.mkdir(mode=0o700)
+        os.chown(directory, uid, gid)
+    return directory, uid, gid
+
+
+def capture(directory, uid, gid, original):
+    nodes = hid_nodes(DINPUT_PID)
+    filename = directory/('dinput-capture-'+time.strftime('%Y%m%d-%H%M%S')+'.jsonl')
+    fd_out = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchown(fd_out, uid, gid)
+    fds = {}
+    with os.fdopen(fd_out, 'w', buffering=1) as output:
+        def emit(record):
+            output.write(json.dumps({'t': round(time.monotonic()-start, 4), **record})+'\n')
+
+        start = time.monotonic()
+        emit({'type': 'start', 'original_mode': original,
+              'nodes': [{'path': n['path'], 'interface': n['interface'], 'release': n['release'],
+                         'descriptor': n['descriptor'].hex()} for n in nodes]})
+        for n in nodes:
+            fds[os.open(n['path'], os.O_RDONLY | os.O_NONBLOCK)] = n
+        last, lines = {}, 0
+        try:
+            for duration, instruction in STEPS:
+                print(f'\n>>> {instruction}  ({duration} s)', flush=True)
+                emit({'type': 'step', 'instruction': instruction})
+                step_end = time.monotonic()+duration
+                while (remaining := step_end-time.monotonic()) > 0:
+                    for fd in select.select(list(fds), [], [], remaining)[0]:
+                        try:
+                            report = os.read(fd, 256)
+                        except OSError:
+                            continue
+                        node = fds[fd]
+                        # Record changes only, bounded, so idle streaming stays small.
+                        if report and last.get(fd) != report and lines < 20000:
+                            last[fd] = report
+                            lines += 1
+                            emit({'type': 'report', 'interface': node['interface'],
+                                  'node': node['path'], 'data': report.hex()})
+        finally:
+            for fd in fds:
+                os.close(fd)
+            emit({'type': 'end', 'changed_reports': lines})
+    return filename
+
+
+def start_trial(journal, uid, gid):
+    node = command_node(XINPUT_PID)
+    if node is None or node['interface'] != 1:
+        raise SystemExit('No supported 0502:f901 interface 1 command collection; nothing changed.')
+    gamepad, rear = read_mode(node['path'])
+    if gamepad != 1:
+        raise SystemExit('Expected XInput mode; nothing changed.')
+    sensor = read_profile(node['path'], SENSOR_OFFSET, SENSOR_SIZE)
+    fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchown(fd, uid, gid)
+    with os.fdopen(fd, 'w') as handle:
+        json.dump({'gamepad': gamepad, 'rear': rear, 'sensor': sensor.hex()}, handle)
+    print(f'Journaled: {GAMEPAD_MODES[gamepad]}, M-keys {REAR_MODES[rear]}, tilt {sensor.hex(" ")}', flush=True)
+    try:
+        node = select_mode(1, 1)
+        print('M-keys: Combination (System Hotkeys) selected and read back.', flush=True)
+        write_profile(node['path'], SENSOR_OFFSET, bytes([sensor[0] & 0xFE]) + sensor[1:])
+        print('Tilt: enable bit cleared in RAM and read back (not saved).', flush=True)
+    except BaseException:
+        print('Trial setup failed; restoring.', flush=True)
+        restore_trial(journal)
+        raise
+
+
+def restore_trial(journal):
+    original = json.loads(journal.read_text())
+    node = command_node(XINPUT_PID)
+    if node is None:
+        raise SystemExit('No XInput command collection; journal kept. Retry --restore.')
+    write_profile(node['path'], SENSOR_OFFSET, bytes.fromhex(original['sensor']))
+    select_mode(original['gamepad'], original['rear'])
+    journal.unlink()
+    print(f"Restored and read back: M-keys {REAR_MODES[original['rear']]}, tilt {original['sensor']}.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--status', action='store_true', help='Only query the current XInput controller settings')
+    action.add_argument('--trial', action='store_true',
+                        help='Select System Hotkeys and turn tilt off in RAM (journaled; undo with --restore)')
+    action.add_argument('--tilt', choices=('on', 'off'),
+                        help="Turn the controller's tilt-to-stick on or off and save it in the controller")
+    action.add_argument('--dinput', action='store_true', help='Switch modes for the attended DInput trial')
+    action.add_argument('--restore', action='store_true', help='Restore the journaled settings of either trial')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise SystemExit('Run with sudo.')
+    if Path('/sys/class/dmi/id/product_name').read_text().strip() != 'Predator PA08-I51':
+        raise SystemExit('This probe targets the Predator PA08-I51 only.')
+    if args.status:
+        show_status()
+        return
+    if args.tilt:
+        set_tilt(args.tilt == 'on')
+        return
+    directory, uid, gid = owner_paths()
+    journal = directory/'controller-mode-original.json'
+    trial_journal = directory/'controller-trial-original.json'
+
+    if args.restore:
+        if trial_journal.exists():
+            restore_trial(trial_journal)
+            return
+        if not journal.exists():
+            raise SystemExit('No journal: nothing to restore.')
+        original = json.loads(journal.read_text())
+        select_mode(original['gamepad'], original['rear'])
+        journal.unlink()
+        print(f"Restored {GAMEPAD_MODES[original['gamepad']]} mode, rear keys {original['rear']}.")
+        return
+    if journal.exists() or trial_journal.exists():
+        raise SystemExit('A previous probe did not finish. Run with --restore first.')
+    if args.trial:
+        start_trial(trial_journal, uid, gid)
+        return
+
+    node = command_node(XINPUT_PID)
+    if node is None:
+        raise SystemExit('Controller is not in the expected XInput topology; nothing changed.')
+    gamepad, rear = read_mode(node['path'])
+    print(f'Current mode: {GAMEPAD_MODES[gamepad]} ({gamepad}), rear keys {rear}.')
+    if gamepad != 1:
+        raise SystemExit('Expected XInput mode before the probe; nothing changed.')
+    fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchown(fd, uid, gid)
+    with os.fdopen(fd, 'w') as handle:
+        json.dump({'gamepad': gamepad, 'rear': rear}, handle)
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
+    filename = None
+    try:
+        print('Switching to DInput mode; the controller will reconnect...', flush=True)
+        select_mode(2, rear)
+        print('DInput active. Follow the prompts on this screen.', flush=True)
+        filename = capture(directory, uid, gid, {'gamepad': gamepad, 'rear': rear})
+    except KeyboardInterrupt:
+        print('\nInterrupted; restoring.', flush=True)
+    finally:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)
+        print('Restoring the original mode...', flush=True)
+        select_mode(gamepad, rear)
+        journal.unlink()
+        print(f'Restored and verified {GAMEPAD_MODES[gamepad]} mode, rear keys {rear}.', flush=True)
+    if filename:
+        print(f'Capture: {filename}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except OSError as error:
+        raise SystemExit(str(error))

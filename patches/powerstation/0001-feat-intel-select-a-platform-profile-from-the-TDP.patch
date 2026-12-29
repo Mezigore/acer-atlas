@@ -1,0 +1,512 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:51:25 +0000
+Subject: [PATCH 1/2] feat(intel): select a platform profile from the TDP
+
+Some firmware ties its fan curves and default power limits to a platform
+profile that is separate from the TDP, while Steam only offers a TDP
+slider. Add platform/platform_profile_overrides.toml: for a model, the
+name of a device in /sys/class/platform-profile and the profile to use
+up to each TDP. The model is matched like the other databases. The file
+ships without entries; the next commit adds the first one.
+
+When a TDP is set, the Intel backend reads the current boost (PL2 above
+PL1), selects the profile of the first entry whose max_tdp is not below
+the TDP, then writes the power limits. Firmware that applies its own
+limits for a profile does so before the profile write returns, so the
+limits written afterwards take effect, with the boost read before the
+change.
+Nothing is written when the profile is already set, and a missing device
+only logs at debug level.
+
+The generic access to /sys/class/platform-profile is in
+acpi/platform_profile.rs, apart from the TDP mapping (the
+PlatformProfileOverride configuration and Tdp::select_profile_for_tdp).
+
+The legacy interface in /sys/firmware/acpi/platform_profile is no longer
+used: the power profile Acpi exposes over DBus now reads and writes the
+class devices the way the kernel's legacy file does. The profile is the
+one all devices share, or "custom" if they differ; the choices are the
+profiles every device supports; a write sets every device, and only if
+all of them support the profile.
+
+The code was drafted with an LLM from a description of the measured
+behaviour and of the kernel's platform_profile.c, then reviewed line by
+line and built. The class interface rewrite of Acpi and the file and
+type names were also drafted with the LLM after review.
+
+Assisted-by: LLM
+---
+ .../platform/platform_profile_overrides.toml  |  12 +++
+ src/performance/gpu/acpi/firmware.rs          | 101 ++++--------------
+ src/performance/gpu/acpi/mod.rs               |   1 +
+ src/performance/gpu/acpi/platform_profile.rs  |  97 +++++++++++++++++
+ src/performance/gpu/amd/hwmon.rs              |   1 +
+ src/performance/gpu/intel/tdp.rs              |  38 ++++++-
+ src/performance/gpu/platform/hardware.rs      |  41 ++++++-
+ src/performance/gpu/platform/model_config.rs  |  22 ++++
+ 8 files changed, 230 insertions(+), 83 deletions(-)
+ create mode 100644 rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml
+ create mode 100644 src/performance/gpu/acpi/platform_profile.rs
+
+diff --git a/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml b/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml
+new file mode 100644
+index 0000000..143163c
+--- /dev/null
++++ b/rootfs/usr/share/powerstation/platform/platform_profile_overrides.toml
+@@ -0,0 +1,12 @@
++# Platform profile to select from the requested TDP. The model is matched like
++# the other databases. Every entry names a device in /sys/class/platform-profile
++# and, in ascending order of TDP, the profile to use up to each max_tdp:
++#
++# [[models]]
++# model_name = "Example Model"
++# device = "example-device"
++# profiles = [
++#     { max_tdp = 15.0, profile = "quiet" },
++#     { max_tdp = 30.0, profile = "balanced" },
++# ]
++models = []
+diff --git a/src/performance/gpu/acpi/firmware.rs b/src/performance/gpu/acpi/firmware.rs
+index 07ea0b0..46b2ad4 100644
+--- a/src/performance/gpu/acpi/firmware.rs
++++ b/src/performance/gpu/acpi/firmware.rs
+@@ -1,9 +1,7 @@
+-use crate::performance::gpu::tdp::{TDPError, TDPResult};
+-
+-use std::fs;
+-
+-const PLATFORM_PROFILE_PATH: &str = "/sys/firmware/acpi/platform_profile";
+-const PLATFORM_PROFILES_AVAIAL_PATH: &str = "/sys/firmware/acpi/platform_profile_choices";
++use crate::performance::gpu::{
++    acpi::platform_profile::{common_choices, common_profile, is_available, set_common_profile},
++    tdp::{TDPError, TDPResult},
++};
+ 
+ /// Implementation of acpi sysfs
+ pub struct Acpi {}
+@@ -11,9 +9,7 @@ pub struct Acpi {}
+ impl Acpi {
+     /// Check if ACPI supports platform profiles on this device
+     pub async fn new() -> Option<Self> {
+-        if fs::metadata(PLATFORM_PROFILE_PATH).is_err()
+-            || fs::metadata(PLATFORM_PROFILES_AVAIAL_PATH).is_err()
+-        {
++        if !is_available() {
+             return None;
+         }
+         Some(Self {})
+@@ -21,50 +17,16 @@ impl Acpi {
+ 
+     /// Reads the currently set power profile
+     pub async fn power_profile(&self) -> TDPResult<String> {
+-        match fs::read(PLATFORM_PROFILE_PATH) {
+-            Ok(data) => {
+-                let profile = match String::from_utf8(data) {
+-                    Ok(profile) => profile.split_whitespace().collect(),
+-                    Err(e) => {
+-                        return Err(TDPError::IOError(format!(
+-                            "Failed to convert utf8 data  to string: {e:?}"
+-                        )))
+-                    }
+-                };
+-
+-                log::info!("Platform profile is currently set to {profile}");
+-                Ok(profile)
+-            }
+-            Err(e) => Err(TDPError::IOError(format!(
+-                "Failed to read platform profile: {e:?}"
+-            ))),
+-        }
++        let profile = common_profile()?;
++        log::info!("Platform profile is currently set to {profile}");
++        Ok(profile)
+     }
+ 
+     /// Returns a list of valid power profiles for this interface
+     pub async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
+-        match fs::read(PLATFORM_PROFILES_AVAIAL_PATH) {
+-            Ok(data) => {
+-                let profiles_raw = match String::from_utf8(data) {
+-                    Ok(profile) => profile,
+-                    Err(e) => {
+-                        return Err(TDPError::IOError(format!(
+-                            "Failed to convert utf8 data  to string: {e:?}"
+-                        )))
+-                    }
+-                };
+-                let mut profiles = Vec::new();
+-                for profile in profiles_raw.split_whitespace() {
+-                    profiles.push(profile.to_string());
+-                }
+-
+-                log::info!("Available platform profiles: {profiles:?}");
+-                Ok(profiles)
+-            }
+-            Err(e) => Err(TDPError::IOError(format!(
+-                "Failed to read platform profile: {e:?}"
+-            ))),
+-        }
++        let profiles = common_choices()?;
++        log::info!("Available platform profiles: {profiles:?}");
++        Ok(profiles)
+     }
+ 
+     /// Sets the power profile to the given value
+@@ -81,45 +43,22 @@ impl Acpi {
+         //only returning and error here.
+         if !valid_profiles.contains(&profile) {
+             log::warn!("Incompatible profile requested: {profile}. Attempting to translate to valid profile.");
+-            match profile.as_str() {
+-                "max-performance" => match fs::write(PLATFORM_PROFILE_PATH, "performance") {
+-                    Ok(_) => {
+-                        log::info!("Set platform perfomance profile to performance");
+-                        return Ok(());
+-                    }
+-                    Err(e) => {
+-                        return Err(TDPError::IOError(format!(
+-                            "Failed to set power profile: {e:?}"
+-                        )))
+-                    }
+-                },
+-                "power-saving" => match fs::write(PLATFORM_PROFILE_PATH, "balanced") {
+-                    Ok(_) => {
+-                        log::info!("Set platform perfomance profile to balanced");
+-                        return Ok(());
+-                    }
+-                    Err(e) => {
+-                        return Err(TDPError::IOError(format!(
+-                            "Failed to set power profile: {e:?}"
+-                        )))
+-                    }
+-                },
++            let translated = match profile.as_str() {
++                "max-performance" => "performance",
++                "power-saving" => "balanced",
+                 _ => {
+                     return Err(TDPError::InvalidArgument(format!(
+                         "{profile} is not a valid profile for Asus WMI."
+                     )))
+                 }
+             };
++            set_common_profile(translated)?;
++            log::info!("Set platform perfomance profile to {translated}");
++            return Ok(());
+         };
+ 
+-        match fs::write(PLATFORM_PROFILE_PATH, profile.clone()) {
+-            Ok(_) => {
+-                log::info!("Set platform perfomance profile to {profile}");
+-                Ok(())
+-            }
+-            Err(e) => Err(TDPError::IOError(format!(
+-                "Failed to set power profile: {e:?}"
+-            ))),
+-        }
++        set_common_profile(&profile)?;
++        log::info!("Set platform perfomance profile to {profile}");
++        Ok(())
+     }
+ }
+diff --git a/src/performance/gpu/acpi/mod.rs b/src/performance/gpu/acpi/mod.rs
+index 1b67bc8..c86661a 100644
+--- a/src/performance/gpu/acpi/mod.rs
++++ b/src/performance/gpu/acpi/mod.rs
+@@ -1 +1,2 @@
+ pub mod firmware;
++pub mod platform_profile;
+diff --git a/src/performance/gpu/acpi/platform_profile.rs b/src/performance/gpu/acpi/platform_profile.rs
+new file mode 100644
+index 0000000..ba8708b
+--- /dev/null
++++ b/src/performance/gpu/acpi/platform_profile.rs
+@@ -0,0 +1,97 @@
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use crate::performance::gpu::tdp::{TDPError, TDPResult};
++
++const PLATFORM_PROFILE_CLASS_PATH: &str = "/sys/class/platform-profile";
++const CUSTOM_PROFILE: &str = "custom";
++
++/// Returns true if a driver registered a device in the platform-profile class
++pub fn is_available() -> bool {
++    class_devices().is_ok_and(|devices| !devices.is_empty())
++}
++
++/// Returns the profile shared by all platform-profile devices, or "custom" if
++/// they differ
++pub fn common_profile() -> TDPResult<String> {
++    let mut devices = class_devices()?.into_iter();
++    let first = devices.next().ok_or(TDPError::FeatureUnsupported)?;
++    let profile = read_profile(&first)?;
++    for device in devices {
++        if read_profile(&device)? != profile {
++            return Ok(CUSTOM_PROFILE.to_string());
++        }
++    }
++
++    Ok(profile)
++}
++
++/// Returns the profiles supported by every platform-profile device
++pub fn common_choices() -> TDPResult<Vec<String>> {
++    let mut devices = class_devices()?.into_iter();
++    let first = devices.next().ok_or(TDPError::FeatureUnsupported)?;
++    let mut choices = read_choices(&first)?;
++    for device in devices {
++        let device_choices = read_choices(&device)?;
++        choices.retain(|choice| device_choices.contains(choice));
++    }
++
++    Ok(choices)
++}
++
++/// Sets the profile of every platform-profile device. Nothing is written
++/// unless every device supports the profile.
++pub fn set_common_profile(profile: &str) -> TDPResult<()> {
++    if !common_choices()?.iter().any(|choice| choice == profile) {
++        return Err(TDPError::InvalidArgument(format!(
++            "{profile} is not supported by all platform profile devices"
++        )));
++    }
++    for device in class_devices()? {
++        fs::write(device.join("profile"), profile)?;
++    }
++
++    Ok(())
++}
++
++/// Sets the profile of the platform-profile device with the given name.
++/// Returns whether the profile changed.
++pub fn set_device_profile(device_name: &str, profile: &str) -> TDPResult<bool> {
++    for device in class_devices()? {
++        let Ok(name) = fs::read_to_string(device.join("name")) else {
++            continue;
++        };
++        if name.trim() != device_name {
++            continue;
++        }
++        if read_profile(&device)? == profile {
++            return Ok(false);
++        }
++        fs::write(device.join("profile"), profile)?;
++        return Ok(true);
++    }
++
++    Err(TDPError::FeatureUnsupported)
++}
++
++fn class_devices() -> TDPResult<Vec<PathBuf>> {
++    let mut devices = Vec::new();
++    for entry in fs::read_dir(PLATFORM_PROFILE_CLASS_PATH)? {
++        devices.push(entry?.path());
++    }
++    devices.sort();
++
++    Ok(devices)
++}
++
++fn read_profile(device: &Path) -> TDPResult<String> {
++    Ok(fs::read_to_string(device.join("profile"))?
++        .trim()
++        .to_string())
++}
++
++fn read_choices(device: &Path) -> TDPResult<Vec<String>> {
++    let choices = fs::read_to_string(device.join("choices"))?;
++
++    Ok(choices.split_whitespace().map(str::to_string).collect())
++}
+diff --git a/src/performance/gpu/amd/hwmon.rs b/src/performance/gpu/amd/hwmon.rs
+index 945791a..0c2d784 100644
+--- a/src/performance/gpu/amd/hwmon.rs
++++ b/src/performance/gpu/amd/hwmon.rs
+@@ -100,6 +100,7 @@ impl Hwmon {
+             min_tdp: (min_value / TDP_SCALE),
+             max_tdp: (max_value / TDP_SCALE),
+             max_boost: 0.0,
++            platform_profile_override: None,
+         };
+ 
+         Some(hardware)
+diff --git a/src/performance/gpu/intel/tdp.rs b/src/performance/gpu/intel/tdp.rs
+index 216bfa2..6540072 100644
+--- a/src/performance/gpu/intel/tdp.rs
++++ b/src/performance/gpu/intel/tdp.rs
+@@ -3,6 +3,7 @@ use std::fs;
+ use std::path::PathBuf;
+ 
+ use crate::performance::gpu::{
++    acpi::platform_profile::set_device_profile,
+     platform::hardware::Hardware,
+     tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
+ };
+@@ -84,6 +85,38 @@ impl Tdp {
+             .or_else(|| self.package_domains.iter().next())
+     }
+ 
++    /// Selects the platform profile configured for the given TDP. Firmware that
++    /// applies its own power limits for a profile does so before the profile
++    /// write returns, so the TDP set afterwards takes effect.
++    fn select_profile_for_tdp(&self, tdp: f64) {
++        let Some(profile_override) = self
++            .hardware
++            .as_ref()
++            .and_then(|h| h.platform_profile_override.as_ref())
++        else {
++            return;
++        };
++        let Some(entry) = profile_override
++            .profiles
++            .iter()
++            .find(|entry| tdp <= entry.max_tdp)
++        else {
++            return;
++        };
++        let device = &profile_override.device;
++        match set_device_profile(device, &entry.profile) {
++            Ok(true) => log::info!(
++                "Set platform profile {device} to {} for TDP {tdp} W",
++                entry.profile
++            ),
++            Ok(false) => (),
++            Err(TDPError::FeatureUnsupported) => {
++                log::debug!("Platform profile device {device} not found")
++            }
++            Err(e) => log::warn!("Failed to set platform profile {device}: {e:?}"),
++        }
++    }
++
+     fn write_limit(&self, file_name: &str, value: &str) -> TDPResult<()> {
+         let mut written = false;
+         let mut error = None;
+@@ -138,7 +171,6 @@ impl TDPDevice for Tdp {
+             log::warn!("{}", err);
+             return Err(TDPError::InvalidArgument(String::from(err)));
+         }
+-
+         // Get the current boost value so the peak tdp can be set *boost*
+         // distance away.
+         let mut boost = self.boost().await?;
+@@ -147,6 +179,10 @@ impl TDPDevice for Tdp {
+             boost = 0.0;
+         }
+ 
++        // After reading the boost: firmware may rewrite both limits for the
++        // new profile.
++        self.select_profile_for_tdp(value);
++
+         // Convert the value to a writable string
+         let value = format!("{}", value * 1000000.0);
+ 
+diff --git a/src/performance/gpu/platform/hardware.rs b/src/performance/gpu/platform/hardware.rs
+index 01bffac..5f31362 100644
+--- a/src/performance/gpu/platform/hardware.rs
++++ b/src/performance/gpu/platform/hardware.rs
+@@ -1,4 +1,6 @@
+-use crate::performance::gpu::platform::model_config::{Config, ModelConfig};
++use crate::performance::gpu::platform::model_config::{
++    Config, ModelConfig, PlatformProfileOverride, PlatformProfileOverrides,
++};
+ use std::collections::HashMap;
+ use std::fs;
+ use std::io::ErrorKind;
+@@ -9,6 +11,7 @@ pub struct Hardware {
+     pub min_tdp: f64,
+     pub max_tdp: f64,
+     pub max_boost: f64,
++    pub platform_profile_override: Option<PlatformProfileOverride>,
+ }
+ 
+ impl Hardware {
+@@ -16,6 +19,7 @@ impl Hardware {
+     pub const AMD_APU_DATABASE: &str = "amd_apu_database.toml";
+     pub const INTEL_APU_DATABASE: &str = "intel_apu_database.toml";
+     pub const DMI_OVERRIDES_APU_DATABASE: &str = "dmi_overrides_apu_database.toml";
++    pub const PLATFORM_PROFILE_OVERRIDES: &str = "platform_profile_overrides.toml";
+ 
+     // Enhanced new method that loads and parses configurations
+     pub fn new() -> Option<Self> {
+@@ -55,6 +59,7 @@ impl Hardware {
+             min_tdp: 0.0,
+             max_tdp: 0.0,
+             max_boost: 0.0,
++            platform_profile_override: None,
+         };
+ 
+         // Get current model with two-level matching strategy
+@@ -77,9 +82,43 @@ impl Hardware {
+             }
+         }
+ 
++        hardware.platform_profile_override =
++            Self::load_platform_profile_override(&platform_dir, &current_model);
++
+         Ok(hardware)
+     }
+ 
++    /// Reads the platform profile override of the given model, if there is one
++    fn load_platform_profile_override(
++        platform_dir: &Path,
++        model: &str,
++    ) -> Option<PlatformProfileOverride> {
++        let path = platform_dir.join(Self::PLATFORM_PROFILE_OVERRIDES);
++        let config_str = match fs::read_to_string(&path) {
++            Ok(config_str) => config_str,
++            Err(e) if e.kind() == ErrorKind::NotFound => {
++                log::debug!("Configuration file does not exist: {:?}", path);
++                return None;
++            }
++            Err(e) => {
++                log::error!("Failed to read configuration file {:?}: {}", path, e);
++                return None;
++            }
++        };
++        let config: PlatformProfileOverrides = match toml::from_str(&config_str) {
++            Ok(config) => config,
++            Err(e) => {
++                log::error!("Failed to parse configuration file {:?}: {}", path, e);
++                return None;
++            }
++        };
++
++        config
++            .models
++            .into_iter()
++            .find(|entry| entry.model_name.eq_ignore_ascii_case(model))
++    }
++
+     // Read and parse a single TOML file
+     fn load_config_file(file_path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
+         match fs::read_to_string(file_path) {
+diff --git a/src/performance/gpu/platform/model_config.rs b/src/performance/gpu/platform/model_config.rs
+index febb804..0eccd0a 100644
+--- a/src/performance/gpu/platform/model_config.rs
++++ b/src/performance/gpu/platform/model_config.rs
+@@ -12,3 +12,25 @@ pub struct ModelConfig {
+     pub max_tdp: f64,
+     pub max_boost: f64,
+ }
++
++#[derive(Deserialize, Serialize, Debug, Clone)]
++pub struct PlatformProfileOverrides {
++    pub models: Vec<PlatformProfileOverride>,
++}
++
++/// Platform profile to select from the requested TDP, for firmware whose
++/// performance modes (and their fan curves) are separate from the TDP.
++#[derive(Deserialize, Serialize, Debug, Clone)]
++pub struct PlatformProfileOverride {
++    pub model_name: String,
++    /// Name of the device in /sys/class/platform-profile
++    pub device: String,
++    /// Profiles in ascending order of their highest TDP
++    pub profiles: Vec<ProfileForTdp>,
++}
++
++#[derive(Deserialize, Serialize, Debug, Clone)]
++pub struct ProfileForTdp {
++    pub max_tdp: f64,
++    pub profile: String,
++}

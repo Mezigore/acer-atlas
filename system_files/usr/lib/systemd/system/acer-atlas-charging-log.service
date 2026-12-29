@@ -1,0 +1,10 @@
+[Unit]
+Description=Acer Atlas: read-only charging logger (/var/log/atlas-charging)
+
+[Service]
+ExecStart=/usr/libexec/acer-atlas/charging-log
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

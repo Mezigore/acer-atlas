@@ -1,0 +1,255 @@
+#!/usr/bin/bash
+# Acer Atlas (Bazzite/SteamOS): the Atlas 8 parts of this image.
+#
+#   acer-atlas status              what is active: kernel drivers, services, Vulkan driver, Decky, overlay
+#   acer-atlas versions            what this image was built from
+#   sudo acer-atlas speakers on    optional speaker correction (a PipeWire filter chain measured on
+#                                  the Atlas 8); active after PipeWire restarts (log out and in)
+#   sudo acer-atlas speakers off   back to the plain speakers
+#
+# Internal: "boot" (acer-atlas-boot.service), "speakers-hw" (user unit atlas-speakers-hw.service),
+# "speakers-unhand" (run by "speakers off" in the user's session).
+#
+# Speaker correction: "on" writes one drop-in, /etc/pipewire/pipewire.conf.d/60-atlas-speakers.conf,
+# holding the filter-chain module of the staged config (the chain runs inside PipeWire's own process,
+# the way Bazzite's hardware profiles ship theirs), with "flags = [ nofail ]" (a broken graph must not
+# take PipeWire down), priority.session = 2000 (the chain becomes the preferred sink) and
+# state.default-volume (WirePlumber's first-time volume for it). The user unit atlas-speakers-hw.service
+# (enabled for all users) then gives the chain the hardware sink's volume the first time, keeps the
+# hardware speaker sink at 1.0 (the chain applies the volume inside its graph) and makes the chain the
+# default sink if the default is the hardware speaker sink. "off" does the reverse first, so the plain
+# speaker does not play at 100 %.
+set -euo pipefail
+
+LIBEXEC=/usr/libexec/acer-atlas
+SHARE=/usr/share/acer-atlas
+MODULES="acer_wmi acer_wmi_battery hid_acer_ec intel_hid ucsi_acpi"
+CAL_DROPIN=/etc/UPower/UPower.conf.d/90-atlas-calibrate-battery.conf
+SPK_CONF=/etc/pipewire/pipewire.conf.d/60-atlas-speakers.conf
+SPK_STAGED=$SHARE/speakers/atlas-speakers.conf
+SPK_HW_SINK=alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Speaker__sink
+SPK_START_VOLUME=0.064    # linear channel volume = slider 0.4 cubed, the first-time volume of the chain
+
+need_root() { [[ $EUID -eq 0 ]] || { echo "Run with sudo" >&2; exit 1; }; }
+log() { echo "acer-atlas: $*"; }
+is_atlas() { [[ "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" == "F900_PTG" ]]; }
+
+session_user() { # the user whose PipeWire session to use: the sudo caller, else Game Mode's autologin user
+    local u=${SUDO_USER:-}
+    [[ -n $u && $u != root ]] || u=$(grep -hs '^User=' /etc/sddm.conf.d/*.conf /etc/sddm.conf | tail -n 1 | cut -d= -f2)
+    [[ -n $u ]] && id -u "$u" >/dev/null 2>&1 && echo "$u"
+}
+
+cmd_boot() { # acer-atlas-boot.service
+    need_root
+    is_atlas || { log "not an Atlas 8"; exit 0; }
+    $LIBEXEC/lights-off || log "lights: not all off"
+    flock /run/atlas-controller-modes.lock $LIBEXEC/controller-modes --tilt off >/dev/null 2>&1 \
+        || log "tilt: not checked (controller not ready?)"
+    # a calibration does not survive a reboot as a unit: a drop-in left from before
+    # would keep UPower from acting on a low battery
+    if [[ -e $CAL_DROPIN ]] && ! systemctl is-active --quiet atlas-calibrate-battery.service; then
+        rm -f $CAL_DROPIN
+        systemctl try-restart upower.service >/dev/null 2>&1 || true
+        log "removed a stale UPower calibration drop-in"
+    fi
+}
+
+module_state() { # module: ours (this image's build), stock, or not loaded
+    local m=$1 f
+    [[ -d /sys/module/$m ]] || { echo "not loaded"; return; }
+    f=$(modinfo -n "$m" 2>/dev/null || true)
+    if [[ $f == */updates/acer-atlas/* ]] && grep -q O "/sys/module/$m/taint" 2>/dev/null; then
+        echo "Atlas build"
+    else
+        echo "stock ($f)"
+    fi
+}
+
+cmd_status() {
+    local m s icd lib hb u
+    echo "image   $(sed -n 's/^image: //p' $SHARE/manifest.txt 2>/dev/null)"
+    echo "kernel  $(uname -r)"
+    if mokutil --sb-state 2>/dev/null | grep -q enabled; then
+        echo "  Secure Boot is ON: the kernel refuses this image's unsigned drivers; turn it off in the firmware setup"
+    fi
+    for m in $MODULES; do printf '  %-17s %s\n' "$m" "$(module_state "$m")"; done
+    for s in inputplumber powerstation steamos-manager tuned tuned-ppd thermald acer-atlas-boot acer-atlas-charging-log plugin_loader; do
+        printf '  %-24s %s\n' "$s" "$(systemctl is-active "$s.service" 2>/dev/null || true)"
+    done
+    icd=/usr/share/vulkan/icd.d/intel_icd.x86_64.json
+    lib=$(sed -n 's/.*"library_path": *"\([^"]*\)".*/\1/p' $icd 2>/dev/null)
+    echo "  Vulkan (Intel, 64-bit): $lib"
+    echo "  mangoapp: $(sed -n 's/^mangoapp: //p' $SHARE/manifest.txt 2>/dev/null)"
+    if systemctl is-active --quiet atlas-calibrate-battery.service; then
+        echo "  battery calibration: running"
+    elif grep -qs force-discharge /sys/class/power_supply/BAT1/charge_behaviour; then
+        echo "  battery calibration: available (sudo atlas-calibrate-battery start)"
+    else
+        echo "  battery calibration: driver not loaded"
+    fi
+    if [[ -f $SPK_CONF ]]; then echo "  speaker correction: on"; else echo "  speaker correction: off (sudo acer-atlas speakers on)"; fi
+    u=$(session_user || true)
+    if [[ -n $u ]]; then
+        hb=$(getent passwd "$u" | cut -d: -f6)/homebrew
+        echo "  Decky Loader: $(cat "$hb/services/.loader.version" 2>/dev/null || echo 'not installed')"
+        for d in "$hb"/plugins/*/; do
+            [[ -f $d/package.json ]] || continue
+            printf '    %-16s %s\n' "$(basename "$d")" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version", "?"))' "$d/package.json" 2>/dev/null)"
+        done
+    fi
+}
+
+# ---- speaker correction (opt-in, see the notes at the top) ----
+
+# python: the hardware speaker sink (argv 1) and the chain (argv 2) as key=value lines
+SPK_PY='
+import json, sys
+want = {sys.argv[1]: "hw", sys.argv[2]: "chain"}
+for o in json.load(sys.stdin):
+    if o.get("type") != "PipeWire:Interface:Node":
+        continue
+    info = o.get("info") or {}
+    name = (info.get("props") or {}).get("node.name")
+    if name not in want:
+        continue
+    k = want[name]
+    print("%s_id=%s" % (k, o["id"]))
+    for p in (info.get("params") or {}).get("Props") or []:
+        cv = p.get("channelVolumes")
+        if cv:
+            print("%s_slider=%.6f" % (k, (sum(cv) / len(cv)) ** (1.0 / 3.0)))
+        if "mute" in p:
+            print("%s_mute=%s" % (k, 1 if p["mute"] else 0))
+'
+
+spk_session() { # root: run a command in the user's PipeWire session
+    local u uid
+    u=$(session_user) || return 1
+    uid=$(id -u "$u")
+    [[ -S /run/user/$uid/pipewire-0 ]] || return 1
+    runuser -u "$u" -- env XDG_RUNTIME_DIR=/run/user/"$uid" "$@"
+}
+
+spk_chain_node() { # node name of the chain in the installed drop-in
+    sed -n 's/^ *node\.name *= *"\([^"]*\)".*$/\1/p' $SPK_CONF | grep -v '\.output$' | head -1
+}
+
+spk_load() { # sets hw_id, hw_slider, hw_mute, chain_id, chain_slider, chain_mute (empty if absent)
+    local line
+    # shellcheck disable=SC2034  # the variables are set by name in the loop below
+    hw_id='' hw_slider='' hw_mute='' chain_id='' chain_slider='' chain_mute=''
+    while IFS= read -r line; do
+        printf -v "${line%%=*}" '%s' "${line#*=}"
+    done < <(pw-dump | python3 -c "$SPK_PY" $SPK_HW_SINK "$(spk_chain_node)")
+}
+
+cmd_speakers_hw() { # user, from atlas-speakers-hw.service at every session start
+    [[ -f $SPK_CONF ]] || { log "speakers-hw: the chain is not enabled"; return 0; }
+    local dflt
+    for _ in {1..40}; do
+        spk_load
+        [[ -n $hw_id && -n $chain_id ]] && break
+        sleep 0.5
+    done
+    if [[ -z $hw_id || -z $chain_id ]]; then
+        log "speakers-hw: the hardware speaker sink or the chain did not appear in 20 s (hw '${hw_id}', chain '${chain_id}')"
+        return 0
+    fi
+    # first time: the user's level moves from the hardware sink to the chain
+    if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 0.999 else 1)' "$hw_slider"; then
+        wpctl set-volume "$chain_id" "$hw_slider"
+        wpctl set-mute "$chain_id" 0
+        log "speakers-hw: chain volume := hardware volume $hw_slider"
+    fi
+    # default sink first (briefly quieter, never louder), then the hardware sink goes to 1.0
+    dflt=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n '1s/^id \([0-9]*\),.*/\1/p')
+    [[ -z $dflt ]] || dflt=$(wpctl inspect "$dflt" | sed -n 's/^ *\** *node\.name = "\(.*\)"$/\1/p' | head -1)
+    if [[ $dflt == "$SPK_HW_SINK" ]]; then
+        wpctl set-default "$chain_id"
+        log "speakers-hw: default sink := the chain"
+    fi
+    wpctl set-volume "$hw_id" 1.0
+    wpctl set-mute "$hw_id" 0
+    log "speakers-hw: hardware sink at 1.0, chain at $(wpctl get-volume "$chain_id" 2>/dev/null)"
+}
+
+cmd_speakers_unhand() { # user: the plain speaker gets the chain's volume and the default sink back
+    spk_load
+    if [[ -z $hw_id ]]; then log "speakers-unhand: no hardware speaker sink"; return 0; fi
+    if [[ -n $chain_id ]]; then
+        wpctl set-volume "$hw_id" "$chain_slider"
+        wpctl set-mute "$hw_id" "${chain_mute:-0}"
+    elif python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 1) > 0.999 else 1)' "$hw_slider"; then
+        wpctl set-volume "$hw_id" 0.4
+        log "speakers-unhand: no chain and the hardware sink was at 1.0: set to 0.4"
+    fi
+    wpctl set-default "$hw_id"
+    log "speakers-unhand: hardware sink at $(wpctl get-volume "$hw_id" 2>/dev/null), default sink := hardware sink"
+}
+
+cmd_speakers_on() {
+    need_root
+    is_atlas || { echo "Not an Atlas 8" >&2; exit 1; }
+    local conf=${1:-$SPK_STAGED} block
+    [[ -f $conf ]] || { echo "no config: $conf" >&2; exit 1; }
+    # the module block of the generated standalone config, with the three additions described above
+    block=$(awk -v vol=$SPK_START_VOLUME '
+        /^    \{ name = libpipewire-module-filter-chain/ { p = 1; print; print "        flags = [ nofail ]"; next }
+        p { print }
+        p && /media\.class += Audio\/Sink/ {
+            print "                priority.session = 2000"
+            print "                state.default-volume = " vol
+        }
+        p && /^    \}$/ { exit }
+    ' "$conf")
+    [[ -n $block ]] || { echo "$conf: no libpipewire-module-filter-chain block" >&2; exit 1; }
+    [[ $(grep -c 'priority.session' <<<"$block") == 1 ]] || { echo "$conf: no capture.props media.class line to extend" >&2; exit 1; }
+    [[ $(tr -cd '{' <<<"$block" | wc -c) == $(tr -cd '}' <<<"$block" | wc -c) ]] || { echo "$conf: unbalanced braces in the module block" >&2; exit 1; }
+    mkdir -p "$(dirname $SPK_CONF)"
+    {
+        echo "# Atlas 8 speaker correction: acer-atlas speakers on ($(basename "$conf"), sha256 $(sha256sum "$conf" | cut -c1-12))"
+        echo "# Remove with: sudo acer-atlas speakers off. The chain applies the volume itself; the hardware"
+        echo "# sink is kept at 1.0 by atlas-speakers-hw.service (user unit)."
+        echo "context.modules = ["
+        echo "$block"
+        echo "]"
+    } > $SPK_CONF
+    systemctl --global enable atlas-speakers-hw.service >/dev/null
+    log "speakers: on; PipeWire reads it at its next start: log out and in, or reboot (the volume moves to the chain at the first session start)"
+}
+
+cmd_speakers_off() {
+    need_root
+    local force=${1:-}
+    if [[ ! -e $SPK_CONF ]]; then
+        systemctl --global disable atlas-speakers-hw.service >/dev/null 2>&1 || true
+        log "speakers: already off"; return 0
+    fi
+    if spk_session /usr/bin/acer-atlas speakers-unhand; then
+        :
+    elif [[ $force == --force ]]; then
+        log "speakers: no user session; the hardware speaker volume may be 100 %: set it before playing"
+    else
+        echo "no user session to hand the volume back (the hardware speaker sink is at 1.0 while the chain is on): log in first, or --force" >&2
+        exit 1
+    fi
+    systemctl --global disable atlas-speakers-hw.service >/dev/null 2>&1 || true
+    rm -f $SPK_CONF
+    log "speakers: off (the chain disappears at the next PipeWire start; the hardware sink keeps the chain's volume)"
+}
+
+case "${1:-}" in
+    boot) cmd_boot ;;
+    status) cmd_status ;;
+    versions) cat $SHARE/manifest.txt ;;
+    speakers)
+        case "${2:-}" in
+            on) shift 2; cmd_speakers_on "$@" ;;
+            off) shift 2; cmd_speakers_off "$@" ;;
+            *) echo "usage: acer-atlas speakers on | off [--force]" >&2; exit 1 ;;
+        esac ;;
+    speakers-hw) cmd_speakers_hw ;;
+    speakers-unhand) cmd_speakers_unhand ;;
+    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

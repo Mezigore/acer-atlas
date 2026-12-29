@@ -1,0 +1,726 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:16:04 +0000
+Subject: [PATCH 2/4] feat(Acer Atlas 8): add native hidraw source for menu and
+ rear buttons
+
+Add an AcerAtlas hidraw source for controller 0502:f901 interfaces 1
+and 2, replacing the generic capability maps in the device config.
+Standard controls and rumble remain on xpad.
+
+A short tap of the Guide button sends a 9e notification without a
+release report, so the generic source never emitted Guide for a tap.
+The driver emits Guide immediately and releases it after 80 ms. It also
+decodes the Quick Access tap and hold, the Guide hold, and M1/M2.
+
+Assisted-by: LLM
+---
+ docs/acer-atlas-8.md                          |  63 ++++++
+ docs/usage.md                                 |   3 +
+ .../devices/50-acer_predator_atlas_8.yaml     |   2 -
+ src/drivers/acer_atlas/driver.rs              | 184 ++++++++++++++++++
+ src/drivers/acer_atlas/event.rs               |  56 ++++++
+ src/drivers/acer_atlas/hid_report.rs          |  47 +++++
+ src/drivers/acer_atlas/mod.rs                 |  16 ++
+ src/drivers/mod.rs                            |   1 +
+ src/input/source/hidraw.rs                    |  38 ++++
+ src/input/source/hidraw/acer_atlas.rs         | 117 +++++++++++
+ 10 files changed, 525 insertions(+), 2 deletions(-)
+ create mode 100644 docs/acer-atlas-8.md
+ create mode 100644 src/drivers/acer_atlas/driver.rs
+ create mode 100644 src/drivers/acer_atlas/event.rs
+ create mode 100644 src/drivers/acer_atlas/hid_report.rs
+ create mode 100644 src/drivers/acer_atlas/mod.rs
+ create mode 100644 src/input/source/hidraw/acer_atlas.rs
+
+diff --git a/docs/acer-atlas-8.md b/docs/acer-atlas-8.md
+new file mode 100644
+index 0000000..5cf1ddf
+--- /dev/null
++++ b/docs/acer-atlas-8.md
+@@ -0,0 +1,63 @@
++# Acer Predator Atlas 8
++
++The `Acer Atlas 8` composite combines the ordinary xpad gamepad with the two
++vendor HID interfaces of USB controller `0502:f901`. The device configuration
++matches Acer systems with the `F900_PTG` baseboard.
++
++The native Acer source handles the following reports:
++
++| Interface | Report | Capability |
++| --- | --- | --- |
++| 1 | `9e 00 00 05 00 ...` | Guide tap, including a synthesized release |
++| 1 | `9a`, byte 1 bit 1 | RightPaddle1 (M1) |
++| 1 | `9a`, byte 1 bit 2 | LeftPaddle1 (M2) |
++| 2 | `37 81 ff` / `37 00 00` | QuickAccess press/release |
++| 2 | Keyboard report `03`, modifier `08`, Tab usage | Guide hold action |
++| 2 | Keyboard report `03`, F22 usage | QuickAccess2 hold action |
++
++The Guide tap is a notification rather than a persistent button state: the
++firmware sends no matching release. The source emits an 80 ms Guide pulse.
++Repeated notifications during that pulse are ignored without extending it.
++Paddle snapshots (`9b`) and unrelated reports do not alter button state.
++Presses are handled from the first report, without requiring an initial idle
++report.
++
++The report layouts were captured on a PA08-I51 with BIOS V1.05, EC 1.3 and USB
++controller release 0105. Ordinary controls and force feedback continue through
++xpad. Configure the rear buttons as **System Hotkeys** in Predator Sense to
++obtain the M1/M2 reports.
++
++## Steam integration
++
++The default `xbox-elite` target provides a familiar gamepad layout and independent
++rear buttons. QuickAccess is represented as the target's Guide+A shortcut.
++The default input profile maps QuickAccess2 to Screenshot, so a right-button
++hold does not open a second menu.
++
++The `deck-uhid` target provides Steam Deck-compatible reports with separate Guide
++and QuickAccess controls. For this composite it advertises the name
++`Predator Atlas 8 Controller`, using InputPlumber's existing generic emulated
++product ID. To select it for the current session, find the Atlas composite ID
++with `inputplumber devices list`, then run:
++
++```sh
++inputplumber device <id> targets set deck-uhid mouse keyboard
++```
++
++This replaces the current output devices. The UI or game must rediscover the
++controller. Device names, button labels and artwork shown by Steam or SDL may be
++overridden by those applications; an advertised controller name is not a promise
++of dedicated Atlas artwork. GPU power controls and other Steam performance-menu
++features are platform integrations, separate from InputPlumber's input support.
++
++In an attended test on Bazzite 45.20261207, Linux exposed the advertised Atlas
++name, while Steam displayed **SteamOS Handheld Controller** with a Steam Deck
++diagram. Atlas-specific Steam branding therefore remains a client integration
++requirement even when native input handling and the advertised name are correct.
++
++Native source handling does not require the older `acer_atlas8_hid_type1` and
++`acer_atlas8_hid_type2` generic capability maps. Existing configurations that
++reference them still select the native source by VID/PID and interface number.
++
++Related hardware investigation:
++[InputPlumber issue 759](https://github.com/ShadowBlip/InputPlumber/issues/759).
+diff --git a/docs/usage.md b/docs/usage.md
+index e80c2e8..6d969d2 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -115,6 +115,9 @@ busctl call org.shadowblip.InputPlumber \
+ 
+ ### Device Compositing & Capability Maps
+ 
++Device-specific setup and protocol notes are available for the
++[Acer Predator Atlas 8](acer-atlas-8.md).
++
+ One feature of InputPlumber is the ability to combine multiple input devices
+ together into a single logical input device called a "Composite Device". This is
+ often required for many handheld gaming PCs that have built-in gamepads with
+diff --git a/rootfs/usr/share/inputplumber/devices/50-acer_predator_atlas_8.yaml b/rootfs/usr/share/inputplumber/devices/50-acer_predator_atlas_8.yaml
+index ec5aea7..4d6b947 100644
+--- a/rootfs/usr/share/inputplumber/devices/50-acer_predator_atlas_8.yaml
++++ b/rootfs/usr/share/inputplumber/devices/50-acer_predator_atlas_8.yaml
+@@ -28,14 +28,12 @@ source_devices:
+       vendor_id: 0x0502
+       product_id: 0xf901
+       interface_num: 2
+-    capability_map_id: acer_atlas8_hid_type1
+   # Atlas 8 Extra buttons (M1 and M2)
+   - group: keyboard
+     hidraw:
+       vendor_id: 0x0502
+       product_id: 0xf901
+       interface_num: 1
+-    capability_map_id: acer_atlas8_hid_type2
+ 
+ # The target input device(s) to emulate by default
+ target_devices:
+diff --git a/src/drivers/acer_atlas/driver.rs b/src/drivers/acer_atlas/driver.rs
+new file mode 100644
+index 0000000..98ed5a0
+--- /dev/null
++++ b/src/drivers/acer_atlas/driver.rs
+@@ -0,0 +1,184 @@
++use std::{
++    ffi::{CString, NulError},
++    time::{Duration, Instant},
++};
++
++use hidapi::{HidApi, HidDevice, HidError};
++use packed_struct::prelude::*;
++use thiserror::Error;
++
++use crate::udev::device::UdevDevice;
++
++use super::{
++    event::{BinaryInput, ButtonEvent, Event},
++    hid_report::{
++        ButtonReport, KeyboardReport, BUTTON_REPORT_ID, BUTTON_REPORT_SIZE, GUIDE_TAP_REPORT,
++        KEYBOARD_REPORT_ID, KEYBOARD_REPORT_SIZE, KEY_F22, KEY_TAB, QUICK_ACCESS_PRESS_REPORT,
++        QUICK_ACCESS_RELEASE_REPORT,
++    },
++    BUTTON_INTERFACE, HID_TIMEOUT, MENU_INTERFACE, PACKET_SIZE, PID, VID,
++};
++
++const GUIDE_PULSE: Duration = Duration::from_millis(80);
++
++/// Errors that can occur in the Acer Atlas driver
++#[derive(Debug, Error)]
++pub enum DriverError {
++    #[error(transparent)]
++    Hid(#[from] HidError),
++    #[error(transparent)]
++    InvalidPath(#[from] NulError),
++    #[error(transparent)]
++    Packing(#[from] PackingError),
++    #[error("Device is not an Acer Atlas controller button interface")]
++    UnsupportedDevice,
++}
++
++/// Driver for the Acer Atlas vendor button and menu interfaces
++#[derive(Debug)]
++pub struct Driver {
++    device: HidDevice,
++    filtered_events: Vec<Event>,
++    guide_hold: bool,
++    guide_release: Option<Instant>,
++    interface: i32,
++    m1: bool,
++    m2: bool,
++    quick_access: bool,
++    quick_access_hold: bool,
++}
++
++impl Driver {
++    /// Open the given Acer Atlas button or menu interface
++    pub fn new(device_info: UdevDevice) -> Result<Self, DriverError> {
++        let interface = device_info.interface_number();
++        if device_info.id_vendor() != VID
++            || device_info.id_product() != PID
++            || ![BUTTON_INTERFACE, MENU_INTERFACE].contains(&interface)
++        {
++            return Err(DriverError::UnsupportedDevice);
++        }
++
++        let path = CString::new(device_info.devnode())?;
++        let device = HidApi::new()?.open_path(&path)?;
++        Ok(Self {
++            device,
++            filtered_events: Vec::new(),
++            guide_hold: false,
++            guide_release: None,
++            interface,
++            m1: false,
++            m2: false,
++            quick_access: false,
++            quick_access_hold: false,
++        })
++    }
++
++    /// Set the events that should not be emitted
++    pub fn update_filtered_events(&mut self, events: Vec<Event>) {
++        self.filtered_events = events;
++    }
++
++    /// Poll the device and read input reports
++    pub fn poll(&mut self) -> Result<Vec<Event>, DriverError> {
++        let mut events = Vec::new();
++        if self
++            .guide_release
++            .is_some_and(|deadline| Instant::now() >= deadline)
++        {
++            self.guide_release = None;
++            events.push(button_event(ButtonEvent::Guide, false));
++        }
++
++        let mut buffer = [0u8; PACKET_SIZE];
++        let size = self.device.read_timeout(&mut buffer, HID_TIMEOUT)?;
++        let report = &buffer[..size];
++        match self.interface {
++            BUTTON_INTERFACE => self.handle_button_report(report, &mut events)?,
++            MENU_INTERFACE => self.handle_menu_report(report, &mut events)?,
++            _ => {}
++        }
++
++        events.retain(|event| !self.is_filtered(event));
++        Ok(events)
++    }
++
++    fn is_filtered(&self, event: &Event) -> bool {
++        self.filtered_events
++            .iter()
++            .any(|filtered| filtered.variant_eq(event))
++    }
++
++    fn handle_button_report(
++        &mut self,
++        report: &[u8],
++        events: &mut Vec<Event>,
++    ) -> Result<(), DriverError> {
++        if report == GUIDE_TAP_REPORT {
++            // Firmware sends a notification for each tap, without a release.
++            // Ignore repeats during the pulse, without extending its deadline.
++            if self.guide_release.is_none() {
++                events.push(button_event(ButtonEvent::Guide, true));
++                self.guide_release = Some(Instant::now() + GUIDE_PULSE);
++            }
++            return Ok(());
++        }
++        if report.len() != BUTTON_REPORT_SIZE || report[0] != BUTTON_REPORT_ID {
++            return Ok(());
++        }
++
++        let report = ButtonReport::unpack_from_slice(report)?;
++        update_button(&mut self.m1, report.m1, ButtonEvent::M1, events);
++        update_button(&mut self.m2, report.m2, ButtonEvent::M2, events);
++        Ok(())
++    }
++
++    fn handle_menu_report(
++        &mut self,
++        report: &[u8],
++        events: &mut Vec<Event>,
++    ) -> Result<(), DriverError> {
++        if report == QUICK_ACCESS_PRESS_REPORT || report == QUICK_ACCESS_RELEASE_REPORT {
++            let pressed = report == QUICK_ACCESS_PRESS_REPORT;
++            update_button(
++                &mut self.quick_access,
++                pressed,
++                ButtonEvent::QuickAccess,
++                events,
++            );
++            return Ok(());
++        }
++        if report.len() != KEYBOARD_REPORT_SIZE || report[0] != KEYBOARD_REPORT_ID {
++            return Ok(());
++        }
++
++        let report = KeyboardReport::unpack_from_slice(report)?;
++        let guide = report.left_meta && report.keys.contains(&KEY_TAB);
++        update_button(&mut self.guide_hold, guide, ButtonEvent::Guide, events);
++        let quick_access = report.keys.contains(&KEY_F22);
++        update_button(
++            &mut self.quick_access_hold,
++            quick_access,
++            ButtonEvent::QuickAccess2,
++            events,
++        );
++        Ok(())
++    }
++}
++
++fn button_event(button: fn(BinaryInput) -> ButtonEvent, pressed: bool) -> Event {
++    Event::Button(button(BinaryInput { pressed }))
++}
++
++fn update_button(
++    state: &mut bool,
++    pressed: bool,
++    button: fn(BinaryInput) -> ButtonEvent,
++    events: &mut Vec<Event>,
++) {
++    if *state == pressed {
++        return;
++    }
++    *state = pressed;
++    events.push(button_event(button, pressed));
++}
+diff --git a/src/drivers/acer_atlas/event.rs b/src/drivers/acer_atlas/event.rs
+new file mode 100644
+index 0000000..46b7fd7
+--- /dev/null
++++ b/src/drivers/acer_atlas/event.rs
+@@ -0,0 +1,56 @@
++use std::mem;
++
++/// Events that can be emitted by the Acer Atlas driver
++#[derive(Clone, Debug)]
++pub enum Event {
++    Button(ButtonEvent),
++}
++
++impl Event {
++    /// Whether two events are the same type, ignoring payload data
++    pub fn variant_eq(&self, other: &Self) -> bool {
++        match (self, other) {
++            (Event::Button(a), Event::Button(b)) => a.variant_eq(b),
++        }
++    }
++}
++
++/// Binary input contains either pressed or unpressed
++#[derive(Clone, Debug, Default)]
++pub struct BinaryInput {
++    pub pressed: bool,
++}
++
++/// Button events from the vendor HID interfaces. Standard gamepad buttons
++/// come through the xpad evdev device.
++#[derive(Clone, Debug)]
++pub enum ButtonEvent {
++    /// Guide button
++    Guide(BinaryInput),
++    /// M1 rear button
++    M1(BinaryInput),
++    /// M2 rear button
++    M2(BinaryInput),
++    /// Quick Access button
++    QuickAccess(BinaryInput),
++    /// Quick Access button hold
++    QuickAccess2(BinaryInput),
++}
++
++impl ButtonEvent {
++    /// Whether the button is pressed
++    pub fn pressed(&self) -> bool {
++        match self {
++            Self::Guide(input)
++            | Self::M1(input)
++            | Self::M2(input)
++            | Self::QuickAccess(input)
++            | Self::QuickAccess2(input) => input.pressed,
++        }
++    }
++
++    /// Whether two events are the same type, ignoring payload data
++    pub fn variant_eq(&self, other: &Self) -> bool {
++        mem::discriminant(self) == mem::discriminant(other)
++    }
++}
+diff --git a/src/drivers/acer_atlas/hid_report.rs b/src/drivers/acer_atlas/hid_report.rs
+new file mode 100644
+index 0000000..f0b8400
+--- /dev/null
++++ b/src/drivers/acer_atlas/hid_report.rs
+@@ -0,0 +1,47 @@
++use packed_struct::prelude::*;
++
++/// Report ID of the rear button report on the button interface
++pub const BUTTON_REPORT_ID: u8 = 0x9a;
++/// Size of the reports on the button interface
++pub const BUTTON_REPORT_SIZE: usize = 16;
++/// Notification sent on the button interface for each Guide tap
++pub const GUIDE_TAP_REPORT: [u8; BUTTON_REPORT_SIZE] =
++    [0x9e, 0, 0, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++
++/// Report ID of the keyboard report on the menu interface
++pub const KEYBOARD_REPORT_ID: u8 = 0x03;
++/// Size of the keyboard report on the menu interface
++pub const KEYBOARD_REPORT_SIZE: usize = 9;
++/// HID usage of the F22 key, sent while Quick Access is held
++pub const KEY_F22: u8 = 0x71;
++/// HID usage of the Tab key, sent with Meta while Guide is held
++pub const KEY_TAB: u8 = 0x2b;
++
++/// Report sent on the menu interface when Quick Access is pressed
++pub const QUICK_ACCESS_PRESS_REPORT: [u8; 3] = [0x37, 0x81, 0xff];
++/// Report sent on the menu interface when Quick Access is released
++pub const QUICK_ACCESS_RELEASE_REPORT: [u8; 3] = [0x37, 0, 0];
++
++/// Rear button report from the button interface
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "16")]
++pub struct ButtonReport {
++    #[packed_field(bytes = "0")]
++    pub report_id: u8,
++    #[packed_field(bits = "13")]
++    pub m2: bool,
++    #[packed_field(bits = "14")]
++    pub m1: bool,
++}
++
++/// Boot keyboard report from the menu interface
++#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[packed_struct(bit_numbering = "msb0", size_bytes = "9")]
++pub struct KeyboardReport {
++    #[packed_field(bytes = "0")]
++    pub report_id: u8,
++    #[packed_field(bits = "12")]
++    pub left_meta: bool,
++    #[packed_field(bytes = "3..=8")]
++    pub keys: [u8; 6],
++}
+diff --git a/src/drivers/acer_atlas/mod.rs b/src/drivers/acer_atlas/mod.rs
+new file mode 100644
+index 0000000..3972262
+--- /dev/null
++++ b/src/drivers/acer_atlas/mod.rs
+@@ -0,0 +1,16 @@
++pub mod driver;
++pub mod event;
++pub mod hid_report;
++
++pub const VID: u16 = 0x0502;
++pub const PID: u16 = 0xf901;
++
++/// USB interface that reports the rear buttons and Guide taps
++pub const BUTTON_INTERFACE: i32 = 1;
++/// USB interface that reports the Quick Access button and button holds
++pub const MENU_INTERFACE: i32 = 2;
++
++const PACKET_SIZE: usize = 64;
++
++// HID buffer read timeout
++const HID_TIMEOUT: i32 = 10;
+diff --git a/src/drivers/mod.rs b/src/drivers/mod.rs
+index 5b845bc..cf30e1c 100644
+--- a/src/drivers/mod.rs
++++ b/src/drivers/mod.rs
+@@ -1,3 +1,4 @@
++pub mod acer_atlas;
+ pub mod dualsense;
+ pub mod flydigi_vader_4_pro;
+ pub mod fts3528;
+diff --git a/src/input/source/hidraw.rs b/src/input/source/hidraw.rs
+index ae7226e..39cfb70 100644
+--- a/src/input/source/hidraw.rs
++++ b/src/input/source/hidraw.rs
+@@ -1,3 +1,4 @@
++pub mod acer_atlas;
+ pub mod ayaneo_haptics;
+ pub mod blocked;
+ pub mod dualsense;
+@@ -35,6 +36,7 @@ use crate::{
+ };
+ 
+ use self::{
++    acer_atlas::AcerAtlas,
+     ayaneo_haptics::AyaneoHaptics,
+     blocked::BlockedHidrawDevice,
+     dualsense::DualSenseController,
+@@ -66,6 +68,7 @@ use super::{InputError, OutputError, SourceDeviceCompatible, SourceDriver, Sourc
+ /// List of available drivers
+ #[derive(Clone, Debug)]
+ pub enum DriverType {
++    AcerAtlas,
+     AyaneoHaptics,
+     Blocked,
+     DualSense,
+@@ -95,6 +98,7 @@ pub enum DriverType {
+ /// [HidRawDevice] represents an input device using the hidraw subsystem.
+ #[derive(Debug)]
+ pub enum HidRawDevice {
++    AcerAtlas(SourceDriver<AcerAtlas>),
+     AyaneoHaptics(SourceDriver<AyaneoHaptics>),
+     Blocked(SourceDriver<BlockedHidrawDevice>),
+     DualSense(SourceDriver<DualSenseController>),
+@@ -124,6 +128,7 @@ pub enum HidRawDevice {
+ impl SourceDeviceCompatible for HidRawDevice {
+     fn get_device_ref(&self) -> DeviceInfoRef<'_> {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.info_ref(),
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.info_ref(),
+             HidRawDevice::Blocked(source_driver) => source_driver.info_ref(),
+             HidRawDevice::DualSense(source_driver) => source_driver.info_ref(),
+@@ -153,6 +158,7 @@ impl SourceDeviceCompatible for HidRawDevice {
+ 
+     fn get_id(&self) -> String {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.get_id(),
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.get_id(),
+             HidRawDevice::Blocked(source_driver) => source_driver.get_id(),
+             HidRawDevice::DualSense(source_driver) => source_driver.get_id(),
+@@ -182,6 +188,7 @@ impl SourceDeviceCompatible for HidRawDevice {
+ 
+     fn client(&self) -> super::client::SourceDeviceClient {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.client(),
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.client(),
+             HidRawDevice::Blocked(source_driver) => source_driver.client(),
+             HidRawDevice::DualSense(source_driver) => source_driver.client(),
+@@ -211,6 +218,7 @@ impl SourceDeviceCompatible for HidRawDevice {
+ 
+     async fn run(self) -> Result<(), Box<dyn Error>> {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.run().await,
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.run().await,
+             HidRawDevice::Blocked(source_driver) => source_driver.run().await,
+             HidRawDevice::DualSense(source_driver) => source_driver.run().await,
+@@ -240,6 +248,7 @@ impl SourceDeviceCompatible for HidRawDevice {
+ 
+     fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.get_capabilities(),
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.get_capabilities(),
+             HidRawDevice::Blocked(source_driver) => source_driver.get_capabilities(),
+             HidRawDevice::DualSense(source_driver) => source_driver.get_capabilities(),
+@@ -269,6 +278,7 @@ impl SourceDeviceCompatible for HidRawDevice {
+ 
+     fn get_output_capabilities(&self) -> Result<Vec<OutputCapability>, OutputError> {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.get_output_capabilities(),
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.get_output_capabilities(),
+             HidRawDevice::Blocked(source_driver) => source_driver.get_output_capabilities(),
+             HidRawDevice::DualSense(source_driver) => source_driver.get_output_capabilities(),
+@@ -308,6 +318,7 @@ impl SourceDeviceCompatible for HidRawDevice {
+ 
+     fn get_device_path(&self) -> String {
+         match self {
++            HidRawDevice::AcerAtlas(source_driver) => source_driver.get_device_path(),
+             HidRawDevice::AyaneoHaptics(source_driver) => source_driver.get_device_path(),
+             HidRawDevice::Blocked(source_driver) => source_driver.get_device_path(),
+             HidRawDevice::DualSense(source_driver) => source_driver.get_device_path(),
+@@ -345,6 +356,21 @@ impl HidRawDevice {
+         driver_type: DriverType,
+     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+         match driver_type {
++            DriverType::AcerAtlas => {
++                let device = AcerAtlas::new(device_info.clone())?;
++                let options = SourceDriverOptions {
++                    poll_rate: Duration::from_millis(0),
++                    buffer_size: 1024,
++                };
++                let source_device = SourceDriver::new_with_options(
++                    composite_device,
++                    device,
++                    device_info.into(),
++                    options,
++                    conf,
++                );
++                Ok(Self::AcerAtlas(source_device))
++            }
+             DriverType::Generic => {
+                 // A capability map is required to use the generic driver
+                 let Some(source_conf) = conf.as_ref() else {
+@@ -719,6 +745,18 @@ impl HidRawDevice {
+         let pid = device.id_product();
+         let iid = device.interface_number();
+ 
++        if vid == drivers::acer_atlas::VID
++            && pid == drivers::acer_atlas::PID
++            && [
++                drivers::acer_atlas::BUTTON_INTERFACE,
++                drivers::acer_atlas::MENU_INTERFACE,
++            ]
++            .contains(&iid)
++        {
++            log::info!("Detected Acer Atlas controller interface {iid}");
++            return Some(DriverType::AcerAtlas);
++        }
++
+         // AYANEO DirectInput controller haptics
+         if vid == ayaneo_haptics::VID && pid == ayaneo_haptics::PID {
+             log::info!("Detected AYANEO DirectInput haptics");
+diff --git a/src/input/source/hidraw/acer_atlas.rs b/src/input/source/hidraw/acer_atlas.rs
+new file mode 100644
+index 0000000..a9274d8
+--- /dev/null
++++ b/src/input/source/hidraw/acer_atlas.rs
+@@ -0,0 +1,117 @@
++use std::collections::HashSet;
++
++use crate::{
++    drivers::acer_atlas::{
++        driver::{Driver, DriverError},
++        event::{ButtonEvent, Event},
++        BUTTON_INTERFACE,
++    },
++    input::{
++        capability::{Capability, Gamepad, GamepadButton},
++        event::{native::NativeEvent, value::InputValue},
++        source::{EventCapability, InputError, SourceInputDevice, SourceOutputDevice},
++    },
++    udev::device::UdevDevice,
++};
++
++/// Acer Atlas source device for the vendor HID buttons. Standard controls and
++/// rumble are handled by xpad.
++#[derive(Debug)]
++pub struct AcerAtlas {
++    driver: Driver,
++    interface: i32,
++}
++
++impl AcerAtlas {
++    pub fn new(device_info: UdevDevice) -> Result<Self, DriverError> {
++        let interface = device_info.interface_number();
++        let driver = Driver::new(device_info)?;
++        Ok(Self { driver, interface })
++    }
++}
++
++impl From<DriverError> for InputError {
++    fn from(error: DriverError) -> Self {
++        Self::DeviceError(error.to_string())
++    }
++}
++
++impl SourceInputDevice for AcerAtlas {
++    fn poll(&mut self) -> Result<Vec<NativeEvent>, InputError> {
++        let events = self.driver.poll()?;
++        Ok(events.into_iter().filter_map(translate_event).collect())
++    }
++
++    fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
++        if self.interface == BUTTON_INTERFACE {
++            return Ok(BUTTON_CAPABILITIES.into());
++        }
++        Ok(MENU_CAPABILITIES.into())
++    }
++
++    fn update_event_filter(&mut self, events: HashSet<Capability>) -> Result<(), InputError> {
++        let filtered = events
++            .iter()
++            .filter_map(EventCapability::from_capability)
++            .collect();
++        self.driver.update_filtered_events(filtered);
++        Ok(())
++    }
++}
++
++impl SourceOutputDevice for AcerAtlas {}
++
++fn translate_event(event: Event) -> Option<NativeEvent> {
++    let value = event.to_value()?;
++    Some(NativeEvent::new(event.to_capability(), value))
++}
++
++impl EventCapability for Event {
++    fn to_value(&self) -> Option<InputValue> {
++        match self {
++            Event::Button(button) => Some(InputValue::Bool(button.pressed())),
++        }
++    }
++
++    fn to_capability(&self) -> Capability {
++        let button = match self {
++            Event::Button(button) => match button {
++                ButtonEvent::Guide(_) => GamepadButton::Guide,
++                ButtonEvent::M1(_) => GamepadButton::RightPaddle1,
++                ButtonEvent::M2(_) => GamepadButton::LeftPaddle1,
++                ButtonEvent::QuickAccess(_) => GamepadButton::QuickAccess,
++                ButtonEvent::QuickAccess2(_) => GamepadButton::QuickAccess2,
++            },
++        };
++        Capability::Gamepad(Gamepad::Button(button))
++    }
++
++    fn from_capability(capability: &Capability) -> Option<Self> {
++        let Capability::Gamepad(Gamepad::Button(button)) = capability else {
++            return None;
++        };
++        let event = match button {
++            GamepadButton::Guide => ButtonEvent::Guide(Default::default()),
++            GamepadButton::LeftPaddle1 => ButtonEvent::M2(Default::default()),
++            GamepadButton::QuickAccess => ButtonEvent::QuickAccess(Default::default()),
++            GamepadButton::QuickAccess2 => ButtonEvent::QuickAccess2(Default::default()),
++            GamepadButton::RightPaddle1 => ButtonEvent::M1(Default::default()),
++            _ => return None,
++        };
++        Some(Event::Button(event))
++    }
++}
++
++/// Capabilities of the button interface
++pub const BUTTON_CAPABILITIES: &[Capability] = &[
++    Capability::Gamepad(Gamepad::Button(GamepadButton::Guide)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftPaddle1)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::RightPaddle1)),
++];
++
++/// Capabilities of the menu interface
++pub const MENU_CAPABILITIES: &[Capability] = &[
++    Capability::Gamepad(Gamepad::Button(GamepadButton::Guide)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::QuickAccess)),
++    Capability::Gamepad(Gamepad::Button(GamepadButton::QuickAccess2)),
++];

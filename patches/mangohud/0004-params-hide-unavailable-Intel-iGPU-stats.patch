@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:33:50 +0000
+Subject: [PATCH 4/5] params: hide unavailable Intel iGPU stats
+
+xe and i915 register hwmon only for discrete GPUs, so on an integrated
+GPU temperature, voltage, memory clock and power limit read 0. Hide them
+when an Intel GPU's DRM node has no hwmon directory. Also hide GPU power
+and efficiency there when the RAPL uncore counter is not readable.
+
+Do not decide this from is_apu(): it is cached from the first poll of
+the fdinfo thread, which may not have run when presets() is applied.
+GPU::is_apu() now also reports the xe backend value for use at draw
+time. Other GPUs are unchanged.
+---
+ src/gpu.h              |  5 +++--
+ src/gpu_fdinfo.cpp     |  5 +++++
+ src/gpu_fdinfo.h       |  2 ++
+ src/overlay_params.cpp | 39 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/src/gpu.h b/src/gpu.h
+index 155c5a3..0aebdcd 100644
+--- a/src/gpu.h
++++ b/src/gpu.h
+@@ -96,8 +96,9 @@ class GPU {
+         bool is_apu() {
+             if (amdgpu)
+                 return amdgpu->is_apu;
+-            else
+-                return false;
++            if (fdinfo)
++                return fdinfo->is_apu();
++            return false;
+         }
+ 
+         std::shared_ptr<Throttling> throttling() {
+diff --git a/src/gpu_fdinfo.cpp b/src/gpu_fdinfo.cpp
+index 26387f6..aca8c3f 100644
+--- a/src/gpu_fdinfo.cpp
++++ b/src/gpu_fdinfo.cpp
+@@ -80,3 +80,8 @@ void GPU_fdinfo::main_thread()
+                           [this]() { return stop_thread || paused; });
+     }
+ }
++
++bool GPU_fdinfo::is_apu() {
++    std::lock_guard<std::mutex> lock(metrics_mutex);
++    return gpu.get_is_apu();
++}
+diff --git a/src/gpu_fdinfo.h b/src/gpu_fdinfo.h
+index e4115c9..dbcccda 100644
+--- a/src/gpu_fdinfo.h
++++ b/src/gpu_fdinfo.h
+@@ -65,4 +65,6 @@ public:
+         }
+         cond_var.notify_one();
+     }
++
++    bool is_apu(); // queries the backend (e.g. xe iGPU)
+ };
+diff --git a/src/overlay_params.cpp b/src/overlay_params.cpp
+index 59ed589..be44518 100644
+--- a/src/overlay_params.cpp
++++ b/src/overlay_params.cpp
+@@ -1455,4 +1455,43 @@ void presets(int preset, struct overlay_params *params, bool inherit) {
+       }
+       break;
+    }
++
++   for (const auto& gpu : gpus->available_gpus) {
++      if (!gpu || gpu->vendor_id != 0x8086)
++         continue;
++
++      // Intel integrated GPUs have no hwmon; discrete ones do (i915 and xe)
++      std::string hwmon_dir = "/sys/class/drm/" + gpu->drm_node + "/device/hwmon";
++      if (dir_exists(hwmon_dir))
++         continue;
++
++      add_to_options(params, "gpu_temp", "0");
++      add_to_options(params, "gpu_junction_temp", "0");
++      add_to_options(params, "gpu_mem_temp", "0");
++      add_to_options(params, "gpu_voltage", "0");
++      add_to_options(params, "gpu_power_limit", "0");
++      add_to_options(params, "gpu_mem_clock", "0");
++
++      static bool rapl_checked = false;
++      static bool rapl_readable = false;
++      if (!rapl_checked) {
++         rapl_checked = true;
++         std::string powercap = "/sys/class/powercap";
++         for (const auto& dir : ls(powercap.c_str())) {
++            std::string name_path = powercap + "/" + dir + "/name";
++            if (file_exists(name_path) && read_line(name_path) == "uncore") {
++               if (access((powercap + "/" + dir + "/energy_uj").c_str(), R_OK) == 0) {
++                  rapl_readable = true;
++                  break;
++               }
++            }
++         }
++      }
++
++      if (!rapl_readable) {
++         add_to_options(params, "gpu_power", "0");
++         add_to_options(params, "gpu_efficiency", "0");
++      }
++      break;
++   }
+ }

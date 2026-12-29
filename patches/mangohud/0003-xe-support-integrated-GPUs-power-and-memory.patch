@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: silentsudin <25103587+silentsudin@users.noreply.github.com>
+Date: Mon, 12 Oct 2026 08:38:31 +0100
+Subject: [PATCH 3/5] xe: support integrated GPUs (power and memory)
+
+xe registers hwmon only for discrete GPUs and integrated GPUs have no
+VRAM region, so on e.g. Panther Lake (OneXPlayer 3, Arc B390) GPU power,
+VRAM and process VRAM always read 0.
+
+- Detect integrated GPUs from DRM_XE_DEVICE_QUERY_MEM_REGIONS (no VRAM
+  region) and report them as APU.
+- Report the sysmem region used/total as VRAM on integrated GPUs, which
+  is where all of their buffers live.
+- Report per-process memory from drm-resident-gtt on integrated GPUs.
+- Without an hwmon energy sensor, read GPU power from the RAPL uncore
+  powercap domain (energy_uj, handling wraparound). energy_uj is root-only
+  since CVE-2020-8694, so this needs a udev rule to be readable.
+- Free the DRM_XE_DEVICE_QUERY_MEM_REGIONS buffer after each poll.
+
+Tested on a OneXPlayer 3 (Panther Lake, xe, kernel 7.2): GPU power,
+VRAM (sysmem used) and process VRAM report plausible values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01TN7fYJCgCJyZs2ppsdDX15
+(cherry picked from commit 57fe134c8c0e872023b1f84bb4d21beca4cf81c1)
+---
+ .../server/metrics/gpu/intel/xe/xe.cpp        | 98 ++++++++++++++++++-
+ .../server/metrics/gpu/intel/xe/xe.hpp        | 12 +++
+ .../server/metrics/gpu/intel/xe/xe_drm.cpp    | 25 ++++-
+ .../server/metrics/gpu/intel/xe/xe_drm.hpp    |  7 ++
+ 4 files changed, 137 insertions(+), 5 deletions(-)
+
+diff --git a/mangohud-next/server/metrics/gpu/intel/xe/xe.cpp b/mangohud-next/server/metrics/gpu/intel/xe/xe.cpp
+index 538328e..68c1c82 100644
+--- a/mangohud-next/server/metrics/gpu/intel/xe/xe.cpp
++++ b/mangohud-next/server/metrics/gpu/intel/xe/xe.cpp
+@@ -1,6 +1,7 @@
+ #include <filesystem>
+ #include "xe.hpp"
+ #include <cmath>
++#include <fstream>
+ 
+ Intel_xe::Intel_xe(
+     const std::string& drm_node, const std::string& pci_dev,
+@@ -18,18 +19,30 @@ void Intel_xe::pre_poll_overrides() {
+     throttling = get_throttling_status();
+ }
+ 
++bool Intel_xe::is_integrated() {
++    return drm_available && !drm.has_vram_region();
++}
++
++// Integrated GPUs: report the GPU's system memory usage as VRAM, since that is
++// where all of its buffers live.
+ float Intel_xe::get_vram_used() {
+     if (!drm_available)
+         return 0.f;
+ 
+-    return drm.get_used_memory() / 1024.f / 1024.f / 1024.f;
++    uint64_t used = is_integrated() ? drm.get_sysmem_used() : drm.get_used_memory();
++    return used / 1024.f / 1024.f / 1024.f;
+ }
+ 
+ float Intel_xe::get_memory_total() {
+     if (!drm_available)
+         return 0.f;
+ 
+-    return drm.get_total_memory() / 1024.f / 1024.f / 1024.f;
++    uint64_t total = is_integrated() ? drm.get_sysmem_total() : drm.get_total_memory();
++    return total / 1024.f / 1024.f / 1024.f;
++}
++
++bool Intel_xe::get_is_apu() {
++    return is_integrated();
+ }
+ 
+ int Intel_xe::get_memory_temp() {
+@@ -60,7 +73,84 @@ int Intel_xe::get_voltage() {
+     return hwmon.get_sensor_value("voltage");
+ }
+ 
++// Local helper: this file is also linked into the legacy HUD, which has its own
++// read_line(), so don't pull in server/common/helpers.cpp.
++static std::string read_first_line(const std::string& path) {
++    std::ifstream file(path);
++    std::string line;
++    std::getline(file, line);
++    return line;
++}
++
++void Intel_xe::find_rapl_uncore() {
++    uncore_searched = true;
++
++    // Prefer the MSR-based intel-rapl domains over intel-rapl-mmio.
++    std::string uncore;
++    std::error_code ec;
++    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/powercap", ec)) {
++        const std::string path = entry.path().string();
++        const std::string dir = entry.path().filename().string();
++
++        if (dir.rfind("intel-rapl", 0) != 0 || read_first_line(path + "/name") != "uncore")
++            continue;
++
++        if (uncore.empty() || dir.rfind("intel-rapl:", 0) == 0)
++            uncore = path;
++    }
++
++    if (uncore.empty()) {
++        SPDLOG_DEBUG("No RAPL uncore domain found for GPU power");
++        return;
++    }
++
++    ifs_uncore_energy.open(uncore + "/energy_uj");
++    if (!ifs_uncore_energy.is_open()) {
++        SPDLOG_WARN("{}/energy_uj is not readable (root-only by default); GPU power unavailable", uncore);
++        return;
++    }
++
++    std::string range = read_first_line(uncore + "/max_energy_range_uj");
++    uncore_max_range = range.empty() ? 0 : std::strtoull(range.c_str(), nullptr, 10);
++    SPDLOG_DEBUG("Using RAPL {} for integrated GPU power", uncore);
++}
++
++float Intel_xe::get_uncore_power_usage() {
++    if (!uncore_searched)
++        find_rapl_uncore();
++
++    if (!ifs_uncore_energy.is_open())
++        return 0.f;
++
++    uint64_t energy = 0;
++    ifs_uncore_energy.clear();
++    ifs_uncore_energy.seekg(0);
++    if (!(ifs_uncore_energy >> energy))
++        return 0.f;
++
++    uint64_t previous = previous_uncore_energy;
++    previous_uncore_energy = energy;
++    if (!previous)
++        return 0.f;
++
++    // energy_uj wraps at max_energy_range_uj
++    uint64_t delta = 0;
++    if (energy >= previous)
++        delta = energy - previous;
++    else if (uncore_max_range > previous)
++        delta = uncore_max_range - previous + energy;
++
++    auto us = std::chrono::duration_cast<std::chrono::microseconds>(delta_time_ns).count();
++    if (us <= 0)
++        return 0.f;
++
++    return static_cast<float>(delta) / us;    // uJ per us = W
++}
++
+ float Intel_xe::get_power_usage() {
++    if (!hwmon.is_open("energy"))
++        return get_uncore_power_usage();
++
+     uint64_t current_power_usage = hwmon.get_sensor_value("energy");
+ 
+     if (!previous_power_usage) {
+@@ -151,6 +241,10 @@ int Intel_xe::get_process_load(pid_t pid) {
+ }
+ 
+ float Intel_xe::get_process_vram_used(pid_t pid) {
++    // Integrated GPUs have no vram0 region; client buffers are accounted as gtt.
++    if (is_integrated())
++        return fdinfo.get_memory_used(pid, "drm-resident-gtt");
++
+     return fdinfo.get_memory_used(pid, "drm-resident-vram0");
+ }
+ 
+diff --git a/mangohud-next/server/metrics/gpu/intel/xe/xe.hpp b/mangohud-next/server/metrics/gpu/intel/xe/xe.hpp
+index 8bcf608..792ddb9 100644
+--- a/mangohud-next/server/metrics/gpu/intel/xe/xe.hpp
++++ b/mangohud-next/server/metrics/gpu/intel/xe/xe.hpp
+@@ -55,6 +55,17 @@ private:
+ 
+     bool drm_available = false;
+ 
++    // Integrated GPUs have no hwmon (xe registers it only for discrete cards),
++    // so GPU power comes from the RAPL "uncore" powercap domain instead.
++    std::ifstream ifs_uncore_energy;
++    uint64_t uncore_max_range = 0;
++    uint64_t previous_uncore_energy = 0;
++    bool uncore_searched = false;
++
++    bool is_integrated();
++    void find_rapl_uncore();
++    float get_uncore_power_usage();
++
+ protected:
+     void pre_poll_overrides() override;
+ 
+@@ -81,6 +92,7 @@ public:
+     float   get_power_usage()                   override;
+     float   get_power_limit()                   override;
+ 
++    bool    get_is_apu()                        override;
+     // float   get_apu_cpu_power() override;    // Investigate
+     // int     get_apu_cpu_temp() override;     // Investigate
+ 
+diff --git a/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.cpp b/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.cpp
+index 560118d..1ddde90 100644
+--- a/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.cpp
++++ b/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.cpp
+@@ -70,19 +70,26 @@ void xe_drm_base::poll() {
+         return;
+     }
+ 
++    has_vram = false;
++
+     for (uint8_t i = 0; i < regions->num_mem_regions; i++) {
+         drm_xe_mem_region mr = regions->mem_regions[i];
+ 
+-        if (mr.mem_class != DRM_XE_MEM_REGION_CLASS_VRAM)
++        if (mr.mem_class == DRM_XE_MEM_REGION_CLASS_SYSMEM) {
++            sysmem_total = mr.total_size;
++            sysmem_used  = mr.used;
++            continue;
++        }
++
++        if (mr.mem_class != DRM_XE_MEM_REGION_CLASS_VRAM || has_vram)
+             continue;
+ 
++        has_vram = true;
+         total_memory = mr.total_size;
+         used_memory  = mr.used;
+ 
+         SPDLOG_TRACE("total_memory = {} MiB", total_memory / 1024.f / 1024.f);
+         SPDLOG_TRACE("used_memory  = {} MiB", used_memory / 1024.f / 1024.f);
+-
+-        break;
+     }
+ 
+     free(ptr);
+@@ -96,4 +103,16 @@ uint64_t xe_drm_base::get_used_memory() const {
+     return used_memory;
+ }
+ 
++bool xe_drm_base::has_vram_region() const {
++    return has_vram;
++}
++
++uint64_t xe_drm_base::get_sysmem_total() const {
++    return sysmem_total;
++}
++
++uint64_t xe_drm_base::get_sysmem_used() const {
++    return sysmem_used;
++}
++
+ xe_drm::xe_drm() {}
+diff --git a/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.hpp b/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.hpp
+index e788d2c..719eb43 100644
+--- a/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.hpp
++++ b/mangohud-next/server/metrics/gpu/intel/xe/xe_drm.hpp
+@@ -8,6 +8,10 @@ private:
+     int card_fd = 0;
+     uint64_t total_memory = 0;
+     uint64_t used_memory = 0;
++    // Integrated GPUs have no VRAM region; their buffers live in the sysmem region.
++    bool has_vram = false;
++    uint64_t sysmem_total = 0;
++    uint64_t sysmem_used = 0;
+ 
+ public:
+     xe_drm_base();
+@@ -15,6 +19,9 @@ public:
+     void poll();
+     uint64_t get_total_memory() const;
+     uint64_t get_used_memory() const;
++    bool has_vram_region() const;
++    uint64_t get_sysmem_total() const;
++    uint64_t get_sysmem_used() const;
+ };
+ 
+ struct xe_drm {

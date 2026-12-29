@@ -1,0 +1,22 @@
+#!/usr/bin/bash
+# Stage "mangoapp": Steam's performance overlay (MangoHud's mangoapp) with the Atlas fan speeds and
+# without the zeros an Intel iGPU cannot report. Same options as the build on the maintainer's Atlas.
+set -xeuo pipefail
+# shellcheck source=/dev/null
+source /ctx/stack.env
+
+OUT=/out
+SRC=/tmp/mangohud
+rm -rf "$OUT" "$SRC" && mkdir -p "$OUT"
+git init -q "$SRC"
+git -C "$SRC" fetch -q --depth 1 "$MANGOHUD_REPO" "$MANGOHUD_BASE"
+git -C "$SRC" checkout -q FETCH_HEAD
+git -C "$SRC" -c user.name=acer-atlas -c user.email=acer-atlas@localhost am -q /ctx/patches/mangohud/*.patch
+
+meson setup "$SRC/build" "$SRC" --prefix=/usr \
+    -Dmangoapp=true -Dmangohudctl=false -Dmangoplot=disabled -Dtests=disabled -Dinclude_doc=false \
+    -Dwith_nvml=disabled -Dwith_xnvctrl=disabled -Dwith_x11=enabled -Dwith_wayland=enabled \
+    -Dwith_dbus=enabled -Duse_system_spdlog=disabled -Ddynamic_string_tokens=true
+ninja -C "$SRC/build" src/mangoapp
+install -m 755 "$SRC/build/src/mangoapp" "$OUT/mangoapp"
+git -C "$SRC" log --format='mangohud: %h %s' -n 5 >"$OUT/sources.txt"

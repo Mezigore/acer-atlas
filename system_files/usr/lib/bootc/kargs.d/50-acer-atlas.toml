@@ -1,0 +1,3 @@
+# Kernel crash reports survive a reboot (systemd-pstore saves them in /var/lib/systemd/pstore)
+kargs = ["efi_pstore.pstore_disable=0"]
+match-architectures = ["x86_64"]

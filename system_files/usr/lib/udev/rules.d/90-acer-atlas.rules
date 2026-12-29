@@ -1,0 +1,6 @@
+# Acer Atlas 8: all RGB lighting off when the logo (0CF2:5130) and the controller (0502:F901) appear
+SUBSYSTEM=="hidraw", ACTION=="add", KERNELS=="*:0CF2:5130.*", RUN+="/usr/libexec/acer-atlas/lights-off %k"
+SUBSYSTEM=="hidraw", ACTION=="add", KERNELS=="*:0502:F901.*", RUN+="/usr/libexec/acer-atlas/lights-off %k"
+# controller tilt (gyro to stick) off when it appears; it writes only if Windows turned it on.
+# The lock keeps the runs for its three hidraw nodes (and the Atlas 8 Decky plugin) apart.
+SUBSYSTEM=="hidraw", ACTION=="add", KERNELS=="*:0502:F901.*", RUN+="/usr/bin/flock /run/atlas-controller-modes.lock /usr/libexec/acer-atlas/controller-modes --tilt off"

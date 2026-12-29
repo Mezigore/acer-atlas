@@ -1,0 +1,12 @@
+[Unit]
+Description=Acer Atlas: Decky Loader and the Atlas plugins for Game Mode's user
+After=local-fs.target home.mount var-home.mount
+Before=plugin_loader.service display-manager.service
+ConditionPathExists=/usr/share/acer-atlas/decky/PluginLoader
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/acer-atlas/decky-setup
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:48:31 +0000
+Subject: [PATCH 2/3] config: add Acer Predator Atlas 8 device entry
+
+Add a device entry for the Acer Predator Atlas 8 (DMI product name
+"Predator PA08-I51", Intel Arc G3 Extreme). Use the power_station TDP
+method so the Steam QAM TDP controls are available through PowerStation,
+the intel GPU performance driver for manual GPU clocks, and the
+deck-uhid InputPlumber target.
+
+Verified on the device (Bazzite Deck 45, kernel 7.3.6-ogc4.1) with a
+PowerStation DMI override of 10-40 W: TdpLimit1 reports 10-40 W, setting
+10, 15 and 30 W through TdpLimit1 changes the RAPL PL1/PL2 limits, a
+10 W limit holds package power at 8-10 W under sustained load, manual
+GPU clocks (900-2300 MHz) apply, and the composite device switches to
+deck-uhid.
+
+Assisted-by: LLM
+---
+ data/devices/acer-predator-atlas-8.toml | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+ create mode 100644 data/devices/acer-predator-atlas-8.toml
+
+diff --git a/data/devices/acer-predator-atlas-8.toml b/data/devices/acer-predator-atlas-8.toml
+new file mode 100644
+index 0000000..b1caf06
+--- /dev/null
++++ b/data/devices/acer-predator-atlas-8.toml
+@@ -0,0 +1,15 @@
++[[device]]
++dmi.sys_vendor = "Acer"
++dmi.product_name = "Predator PA08-I51"
++device = "predator_atlas"
++variant = "PA08-I51"
++friendly_name = "Acer Predator Atlas 8"
++
++[gpu_performance]
++driver = "intel"
++
++[tdp_limit]
++method = "power_station"
++
++[inputplumber]
++target_devices = ["deck-uhid", "keyboard", "mouse"]

@@ -1,0 +1,101 @@
+#!/usr/bin/bash
+# acer-atlas-decky.service (every boot): Decky Loader and this image's plugins for Game Mode's user.
+#
+# Decky: installed once, the way Decky's own installer does it (from the copy in this image, no
+# download), if neither Decky nor a record of an earlier install exists. Decky updates itself from
+# then on. If the user uninstalls Decky later, it is not installed again.
+# Plugins (decky-atlas8, decky-xess, AnyAspectRatio): installed if missing, updated when this image
+# carries a newer version; a plugin the user removed stays removed.
+set -euo pipefail
+
+STAGE=/usr/share/acer-atlas/decky
+STATE=/var/lib/acer-atlas/decky
+log() { echo "decky-setup: $*"; }
+
+user=$(grep -hs '^User=' /etc/sddm.conf.d/*.conf /etc/sddm.conf | tail -n 1 | cut -d= -f2 || true)
+if [[ -z $user ]]; then
+    mapfile -t users < <(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $6 ~ /^\/(var\/)?home\// { print $1 }')
+    [[ ${#users[@]} -eq 1 ]] && user=${users[0]}
+fi
+[[ -n $user ]] && home=$(getent passwd "$user" | cut -d: -f6) && [[ -d $home ]] ||
+    { log "no Game Mode user yet; trying again at the next boot"; exit 0; }
+group=$(id -gn "$user")
+HB=$home/homebrew
+UNIT=/etc/systemd/system/plugin_loader.service
+mkdir -p "$STATE"
+changed=0
+
+# ---- Decky Loader ----
+if [[ ! -e $UNIT && ! -e $STATE/loader ]]; then
+    version=$(cat "$STAGE/VERSION")
+    log "installing Decky Loader $version for $user"
+    runuser -u "$user" -- mkdir -p "$HB/plugins" "$HB/services"
+    install -m 755 "$STAGE/PluginLoader" "$HB/services/PluginLoader"
+    echo "$version" >"$HB/services/.loader.version"
+    chown "$user:$group" "$HB/services/.loader.version"
+    chcon -t bin_t "$HB/services/PluginLoader" 2>/dev/null || true
+    cat >"$UNIT" <<EOF
+[Unit]
+Description=SteamDeck Plugin Loader
+After=network.target
+[Service]
+Type=simple
+User=root
+Restart=always
+KillMode=process
+TimeoutStopSec=15
+ExecStart=$HB/services/PluginLoader
+WorkingDirectory=$HB/services
+Environment=UNPRIVILEGED_PATH=$HB
+Environment=PRIVILEGED_PATH=$HB
+Environment=LOG_LEVEL=DEBUG
+[Install]
+WantedBy=multi-user.target
+EOF
+    # Bazzite's "ujust setup-decky" does this too, for plugins that expect /home/deck
+    [[ -e /home/deck || -L /home/deck ]] || ln -s "$home" /home/deck
+    systemctl daemon-reload
+    systemctl enable plugin_loader.service
+    echo "$version" >"$STATE/loader"
+    changed=1
+elif [[ -e $UNIT && ! -e $STATE/loader ]]; then
+    echo "installed before this image" >"$STATE/loader"
+fi
+[[ -e $UNIT ]] || { log "Decky Loader was removed by the user; leaving it removed"; exit 0; }
+
+# Decky talks to Steam through its remote debugging port, which this file turns on
+if [[ -d $home/.steam/steam && ! -e $home/.steam/steam/.cef-enable-remote-debugging ]]; then
+    runuser -u "$user" -- touch "$home/.steam/steam/.cef-enable-remote-debugging"
+fi
+
+# ---- plugins ----
+version_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version", "0"))' "$1/package.json" 2>/dev/null || echo 0; }
+newer() { [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1) == "$1" ]]; }
+
+mkdir -p "$HB/plugins"
+for src in "$STAGE"/plugins/*/; do
+    name=$(basename "$src")
+    dst=$HB/plugins/$name
+    want=$(version_of "$src")
+    if [[ ! -d $dst ]]; then
+        if [[ -e $STATE/plugin-$name ]]; then continue; fi   # the user removed it
+    else
+        have=$(version_of "$dst")
+        newer "$want" "$have" || { echo "$have" >"$STATE/plugin-$name"; continue; }
+        rm -rf "$dst"
+    fi
+    log "installing plugin $name $want"
+    cp -a "$src" "$dst"
+    # as Decky does: plugins with the "root" flag stay root's, the others belong to the user
+    if ! python3 -c 'import json,sys; sys.exit(0 if "root" in json.load(open(sys.argv[1])).get("flags", []) else 1)' "$dst/plugin.json"; then
+        chown -R "$user:$group" "$dst"
+    fi
+    restorecon -R "$dst" 2>/dev/null || true
+    echo "$want" >"$STATE/plugin-$name"
+    changed=1
+done
+
+if [[ $changed == 1 ]]; then
+    systemctl --no-block try-restart plugin_loader.service
+    systemctl --no-block start plugin_loader.service
+fi

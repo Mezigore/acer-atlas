@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Melikidze <95027177+Mezigore@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:26:41 +0000
+Subject: [PATCH 2/5] hud: show the acer platform GPU fan when the GPU reports
+ none
+
+acer-wmi exposes fan2_input as the GPU fan. Integrated GPUs (e.g. Intel
+xe) report no fan, so the GPU row showed 0. Use the platform value then,
+so the gpu_fan HUD element works on Acer devices with an iGPU.
+---
+ README.md            |  4 ++--
+ src/cpu.cpp          | 19 +++++++++++++++++++
+ src/cpu.h            |  3 +++
+ src/hud_elements.cpp | 29 +++++++++++++++++------------
+ src/overlay.cpp      |  3 ++-
+ 5 files changed, 43 insertions(+), 15 deletions(-)
+
+diff --git a/README.md b/README.md
+index d5e6d8a..982728f 100644
+--- a/README.md
++++ b/README.md
+@@ -382,7 +382,7 @@ Parameters that are enabled by default have to be explicitly disabled. These (cu
+ | `engine_version`                   | Display OpenGL or vulkan and vulkan-based render engine's version                     |
+ | `exec`                             | Display output of bash command in next column, e.g. `custom_text=/home` , `exec=df -h /home \| tail -n 1`. Only works with `legacy_layout=0` |
+ | `exec_name`                        | Display current exec name                                                             |
+-| `fan`                              | Shows the Steam Deck fan rpm                                                          |
++| `fan`                              | Shows the platform fan rpm (Steam Deck and other supported handhelds)                   |
+ | `fcat`                             | Enables frame capture analysis                                                        |
+ | `fcat_overlay_width=`              | Sets the width of fcat. Default is `24`                                               |
+ | `fcat_screen_edge=`                | Decides the edge fcat is displayed on. A value between `1` and `4`                    |
+@@ -414,7 +414,7 @@ Parameters that are enabled by default have to be explicitly disabled. These (cu
+ | `gamemode`                         | Show if GameMode is on                                                                |
+ | `gpu_color`<br>`cpu_color`<br>`vram_color`<br>`ram_color`<br>`io_color`<br>`engine_color`<br>`frametime_color`<br>`background_color`<br>`text_color`<br>`media_player_color`<br>`network_color`         | Change default colors: `gpu_color=RRGGBB` |
+ | `gpu_core_clock`<br>`gpu_mem_clock`| Display GPU core/memory frequency                                                     |
+-| `gpu_fan`                          | GPU fan in RPM, except NVIDIA where it is a percentage |
++| `gpu_fan`                          | GPU fan in RPM, except NVIDIA where it is a percentage (falls back to platform fan when the GPU reports none)      |
+ | `gpu_load_change`                  | Change the color of the GPU load depending on load                                    |
+ | `gpu_load_color`                   | Set the colors for the gpu load change low,medium and high. e.g `gpu_load_color=0000FF,00FFFF,FF00FF` |
+ | `gpu_load_value`                   | Set the values for medium and high load e.g `gpu_load_value=50,90`                    |
+diff --git a/src/cpu.cpp b/src/cpu.cpp
+index 9db095b..8eb47b9 100644
+--- a/src/cpu.cpp
++++ b/src/cpu.cpp
+@@ -119,6 +119,10 @@ CPUStats::~CPUStats()
+         fclose(m_platformFanFile);
+         m_platformFanFile = nullptr;
+     }
++    if (m_platformGpuFanFile) {
++        fclose(m_platformGpuFanFile);
++        m_platformGpuFanFile = nullptr;
++    }
+ }
+ 
+ bool CPUStats::Init()
+@@ -347,6 +351,7 @@ bool CPUStats::UpdateCpuTemp() {
+ bool CPUStats::UpdatePlatformFanSpeed() {
+     if (!GetPlatformFanFile()) {
+         m_platformFanSpeed = -1;
++        m_platformGpuFanSpeed = -1;
+         return false;
+     }
+ 
+@@ -356,6 +361,15 @@ bool CPUStats::UpdatePlatformFanSpeed() {
+     int fan_speed = 0;
+     bool ret = fscanf(m_platformFanFile, "%d", &fan_speed) == 1;
+     m_platformFanSpeed = ret ? fan_speed / m_platformFanDivisor : -1;
++
++    if (m_platformGpuFanFile) {
++        rewind(m_platformGpuFanFile);
++        fflush(m_platformGpuFanFile);
++        int gpu_fan_speed = 0;
++        bool ret2 = fscanf(m_platformGpuFanFile, "%d", &gpu_fan_speed) == 1;
++        m_platformGpuFanSpeed = ret2 ? gpu_fan_speed / m_platformFanDivisor : -1;
++    }
++
+     return ret;
+ }
+ 
+@@ -787,6 +801,11 @@ bool CPUStats::GetPlatformFanFile() {
+ 
+         SPDLOG_DEBUG("hwmon: using platform fan input: {}", input);
+         m_platformFanFile = fopen(input.c_str(), "r");
++        if (m_platformFanFile && name == "acer") {
++            std::string input2 = path + "/fan2_input";
++            if (file_exists(input2))
++                m_platformGpuFanFile = fopen(input2.c_str(), "r");
++        }
+         return m_platformFanFile != nullptr;
+     }
+ 
+diff --git a/src/cpu.h b/src/cpu.h
+index d904f4a..2d316e4 100644
+--- a/src/cpu.h
++++ b/src/cpu.h
+@@ -192,6 +192,7 @@ public:
+    bool InitCpuPowerData();
+    double GetCPUPeriod() { return m_cpuPeriod; }
+    int GetPlatformFanSpeed() const { return m_platformFanSpeed; }
++   int GetPlatformGpuFanSpeed() const { return m_platformGpuFanSpeed; }
+    void get_cpu_cores_types();
+    void get_cpu_cores_types_intel();
+    void get_cpu_cores_types_arm();
+@@ -213,8 +214,10 @@ private:
+    FILE *m_cpuTempFile = nullptr;
+    std::vector<FILE*> m_cpuTempFiles;
+    FILE *m_platformFanFile = nullptr;
++   FILE *m_platformGpuFanFile = nullptr;
+    int m_platformFanDivisor = 1;
+    int m_platformFanSpeed = -1;
++   int m_platformGpuFanSpeed = -1;
+    std::unique_ptr<CPUPowerData> m_cpuPowerData;
+ 
+    bool GetPlatformFanFile();
+diff --git a/src/hud_elements.cpp b/src/hud_elements.cpp
+index 7fa80e7..c6eb03d 100644
+--- a/src/hud_elements.cpp
++++ b/src/hud_elements.cpp
+@@ -231,20 +231,25 @@ void HudElements::gpu_stats(){
+                 ImGui::PopFont();
+             }
+ 
+-            if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_fan] && !gpu->is_apu()){
+-                ImguiNextColumnOrNewRow();
+-                right_aligned_text(text_color, HUDElements.ralign_width, "%i", gpu->metrics.fan_speed);
+-                ImGui::SameLine(0, 1.0f);
+-                if (gpu->metrics.fan_rpm) {
+-                    ImGui::PushFont(HUDElements.sw_stats->font_small);
+-                    HUDElements.TextColored(HUDElements.colors.text, "RPM");
+-                } else {
+-                    HUDElements.TextColored(HUDElements.colors.text, "%%");
+-                    ImGui::PushFont(HUDElements.sw_stats->font_small);
++            if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_fan]){
++                bool has_platform_gpu_fan = (cpuStats.GetPlatformGpuFanSpeed() >= 0);
++                bool use_platform = (gpu->metrics.fan_speed == 0 && has_platform_gpu_fan);
++                if (!gpu->is_apu() || use_platform) {
++                    ImguiNextColumnOrNewRow();
++                    int display_fan = use_platform ? cpuStats.GetPlatformGpuFanSpeed() : gpu->metrics.fan_speed;
++                    right_aligned_text(text_color, HUDElements.ralign_width, "%i", display_fan);
+                     ImGui::SameLine(0, 1.0f);
+-                    HUDElements.TextColored(HUDElements.colors.text, "FAN");
++                    if (gpu->metrics.fan_rpm || use_platform) {
++                        ImGui::PushFont(HUDElements.sw_stats->font_small);
++                        HUDElements.TextColored(HUDElements.colors.text, "RPM");
++                    } else {
++                        HUDElements.TextColored(HUDElements.colors.text, "%%");
++                        ImGui::PushFont(HUDElements.sw_stats->font_small);
++                        ImGui::SameLine(0, 1.0f);
++                        HUDElements.TextColored(HUDElements.colors.text, "FAN");
++                    }
++                    ImGui::PopFont();
+                 }
+-                ImGui::PopFont();
+             }
+ 
+             if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_gpu_core_clock]){
+diff --git a/src/overlay.cpp b/src/overlay.cpp
+index 17eef73..66390de 100644
+--- a/src/overlay.cpp
++++ b/src/overlay.cpp
+@@ -119,7 +119,8 @@ void update_hw_info(const struct overlay_params& params, uint32_t vendorID)
+    }
+ 
+ #ifdef __linux__
+-   if (real_params->enabled[OVERLAY_PARAM_ENABLED_fan])
++   if (real_params->enabled[OVERLAY_PARAM_ENABLED_fan] ||
++       real_params->enabled[OVERLAY_PARAM_ENABLED_gpu_fan])
+       cpuStats.UpdatePlatformFanSpeed();
+    if (real_params->enabled[OVERLAY_PARAM_ENABLED_battery])
+       Battery_Stats.update();
