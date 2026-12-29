@@ -2,6 +2,8 @@
 # BASE_TAG: stable or testing (Bazzite's own channels).
 ARG BASE_IMAGE=ghcr.io/ublue-os/bazzite-deck
 ARG BASE_TAG=stable
+# Fedora release of the base image (checked in build.sh)
+ARG FEDORA_RELEASE=45
 
 FROM scratch AS ctx
 COPY build_files /
@@ -23,7 +25,8 @@ RUN --mount=type=bind,from=ctx,source=/,target=/ctx /ctx/build-daemons.sh
 FROM builder AS mesa
 RUN --mount=type=bind,from=ctx,source=/,target=/ctx /ctx/build-mesa.sh
 
-FROM builder AS mangoapp
+# mangoapp: plain Fedora of the base image's release (Bazzite excludes the Fedora Mesa packages GLFW needs)
+FROM registry.fedoraproject.org/fedora:${FEDORA_RELEASE} AS mangoapp
 RUN --mount=type=bind,from=ctx,source=/,target=/ctx /ctx/build-mangoapp.sh
 
 FROM builder AS decky

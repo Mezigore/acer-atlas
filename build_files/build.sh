@@ -69,6 +69,14 @@ fi
 
 systemctl enable acer-atlas-boot.service acer-atlas-charging-log.service acer-atlas-decky.service
 
+# every binary we ship must find its libraries in this image
+for f in /usr/bin/inputplumber /usr/bin/powerstation /usr/lib/steamos-manager /usr/bin/mangoapp \
+    /usr/lib64/acer-atlas/mesa-main/libvulkan_intel.so; do
+    if ldd "$f" | grep 'not found'; then echo "$f: missing libraries"; exit 1; fi
+done
+[[ $(rpm -E %fedora) == "$(sed -n 's/^FEDORA_RELEASE=//p' /ctx/stack.env)" ]] ||
+    { echo "the base image is Fedora $(rpm -E %fedora): update FEDORA_RELEASE in stack.env and the Containerfile"; exit 1; }
+
 # ---- what this image is
 {
     echo "image: Acer Atlas (Bazzite/SteamOS) $(date -u +%Y%m%d), on $(jq -r '."image-name" + ":" + ."image-branch" + " " + .version' /usr/share/ublue-os/image-info.json)"

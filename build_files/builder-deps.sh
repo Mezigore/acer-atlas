@@ -1,7 +1,7 @@
 #!/usr/bin/bash
-# Build tools for every builder stage, installed once on a copy of the base image (the stage
-# "builder" is never shipped). Building on the base image itself keeps the kernel headers and the
-# libraries the same as in the final image.
+# Build tools for the builder stages that start from the base image (the stage "builder" is never
+# shipped). Building on the base image itself keeps the kernel headers and the libraries the same
+# as in the final image. mangoapp builds on plain Fedora instead (see build-mangoapp.sh).
 set -xeuo pipefail
 
 dnf5 -y install --setopt=install_weak_deps=False --skip-unavailable \
@@ -11,10 +11,9 @@ dnf5 -y install --setopt=install_weak_deps=False --skip-unavailable \
     libevdev-devel systemd-devel libusb1-devel pciutils-devel glib2-devel speech-dispatcher-devel \
     meson ninja-build python3-mako python3-pyyaml python3-packaging python3-ply glslang bison flex \
     libdrm-devel expat-devel zlib-devel libzstd-devel \
-    libX11-devel libxcb-devel libXext-devel libXrandr-devel libxshmfence-devel libXi-devel \
-    wayland-devel wayland-protocols-devel libxkbcommon-devel libdisplay-info-devel \
-    libclc libclc-devel spirv-tools-devel spirv-llvm-translator-devel \
-    dbus-devel glfw-devel libglvnd-devel mesa-libGL-devel \
+    libX11-devel libxcb-devel libXext-devel libXrandr-devel libxshmfence-devel \
+    wayland-devel wayland-protocols-devel libdisplay-info-devel \
+    libclc spirv-tools-devel spirv-llvm-translator-devel \
     nodejs nodejs-npm
 
 KVER=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -printf '%f\n')

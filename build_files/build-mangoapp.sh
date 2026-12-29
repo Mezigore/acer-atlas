@@ -1,7 +1,12 @@
 #!/usr/bin/bash
 # Stage "mangoapp": Steam's performance overlay (MangoHud's mangoapp) with the Atlas fan speeds and
 # without the zeros an Intel iGPU cannot report. Same options as the build on the maintainer's Atlas.
+# Runs on plain Fedora of the same release as the base image: Bazzite excludes Fedora's Mesa packages,
+# and GLFW's development package needs Fedora's GLU. The libraries it links (GLFW, libglvnd, X11,
+# Wayland) are in the base image; the final stage checks that.
 set -xeuo pipefail
+dnf5 -y install --setopt=install_weak_deps=False gcc-c++ git-core meson ninja-build python3-mako \
+    glslang glfw-devel libglvnd-devel libX11-devel wayland-devel libxkbcommon-devel dbus-devel
 # shellcheck source=/dev/null
 source /ctx/stack.env
 
