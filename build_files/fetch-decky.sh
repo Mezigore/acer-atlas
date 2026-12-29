@@ -31,9 +31,12 @@ done
 # AnyAspectRatio's Decky frontend from the pull request branch (only its folder is checked out)
 A=$W/aar
 git init -q "$A"
+# a named remote: the partial fetch makes it the promisor that checkout gets the folder's files from
+git -C "$A" remote add origin "$AAR_FRONTEND_REPO"
 git -C "$A" sparse-checkout set AnyAspectRatioDecky
-git -C "$A" fetch -q --depth 1 --filter=blob:none "$AAR_FRONTEND_REPO" "$AAR_FRONTEND_COMMIT"
+git -C "$A" fetch -q --depth 1 --filter=blob:none origin "$AAR_FRONTEND_COMMIT"
 git -C "$A" checkout -q FETCH_HEAD
+test -f "$A/AnyAspectRatioDecky/package.json"
 npm install -g --silent pnpm@9.15.9
 (cd "$A/AnyAspectRatioDecky" && pnpm install --frozen-lockfile && pnpm run build)
 install -m 644 "$A/AnyAspectRatioDecky/dist/index.js" "$OUT/plugins/AnyAspectRatio/dist/index.js"
