@@ -9,6 +9,9 @@ source /ctx/stack.env
 
 OUT=/out
 W=/tmp/decky
+# root's home (/var/roothome) and npm's global prefix (/usr/local -> /var/usrlocal) do not exist here
+export HOME=/tmp/home npm_config_prefix=/tmp/npm-global PATH=/tmp/npm-global/bin:$PATH
+mkdir -p "$HOME"
 rm -rf "$OUT" "$W" && mkdir -p "$OUT/plugins" "$W"
 
 fetch() { # url sha256 file

@@ -7,6 +7,9 @@ source /ctx/stack.env
 
 OUT=/out
 SRC=/tmp/src
+# root's home in the base image is /var/roothome, which does not exist during the build
+export HOME=/tmp/home CARGO_HOME=/tmp/cargo
+mkdir -p "$HOME" "$CARGO_HOME"
 rm -rf "$OUT" "$SRC" && mkdir -p "$OUT" "$SRC"
 
 checkout() { # name repo commit: the commit plus patches/<name>/*.patch in $SRC/<name>
