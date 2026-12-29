@@ -38,15 +38,8 @@ signed kernel drivers (see Secure Boot).
 Turn **Secure Boot off** in the firmware setup first (press F2 at power on). With Secure Boot on,
 the kernel refuses this image's drivers: the Atlas still boots, but without the Atlas 8 drivers.
 
-**From the ISO** (a new installation): the ISO is Bazzite's own installer with this image
-inside, so the first boot already has everything. It is built by the "Build installer ISO"
-workflow ([Actions](https://github.com/Mezigore/acer-atlas/actions/workflows/build-iso.yml)):
-download `acer-atlas-stable-<date>-amd64.iso` from the latest run's artifacts (for now this
-needs a GitHub login), write it to a USB stick (Fedora Media Writer, balenaEtcher or Ventoy),
-start the Atlas from the stick through the firmware's boot menu, and install as with Bazzite.
-
-**From Bazzite Deck** (already installed, "Handheld" edition from [bazzite.gg](https://bazzite.gg)):
-in Desktop Mode, open Konsole and run (for Bazzite's testing channel, use `:testing`):
+Install Bazzite Deck ("Handheld" edition from [bazzite.gg](https://bazzite.gg)), then in
+Desktop Mode open Konsole and run (for Bazzite's testing channel, use `:testing`):
 
 ```sh
 sudo rpm-ostree rebase ostree-unverified-registry:ghcr.io/mezigore/acer-atlas:stable
@@ -106,9 +99,7 @@ exact kernel; if our patch no longer fits, that image keeps the stock driver and
 `acer-atlas versions`.
 
 GitHub Actions builds both channels every day ([`.github/workflows/build.yml`](.github/workflows/build.yml)),
-starting from Universal Blue's [image-template](https://github.com/ublue-os/image-template). The
-installer ISO ([`installer/`](installer/), [`build-iso.yml`](.github/workflows/build-iso.yml)) is
-Bazzite's live installer with this image as the payload.
+starting from Universal Blue's [image-template](https://github.com/ublue-os/image-template).
 
 ## How this code is written
 
