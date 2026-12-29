@@ -4,11 +4,14 @@
 # Runs on plain Fedora of the same release as the base image: Bazzite excludes Fedora's Mesa packages,
 # and GLFW's development package needs Fedora's GLU. The libraries it links (GLFW, libglvnd, X11,
 # Wayland) are in the base image; the final stage checks that.
+# wlr-protocols comes from Fedora: MangoHud's fallback downloads it from gitlab.freedesktop.org,
+# whose bot protection can answer a CI runner with a page instead of the archive.
 set -xeuo pipefail
 dnf5 -y install --setopt=install_weak_deps=False gcc-c++ git-core meson ninja-build python3-mako \
     glslang glfw-devel libglvnd-devel libX11-devel libXi-devel wayland-devel libxkbcommon-devel \
     wayland-protocols-devel dbus-devel libdrm-devel vulkan-loader-devel \
-    gperf mesa-libgbm-devel libxcb-devel yaml-cpp-devel libcap-devel libstdc++-static
+    gperf mesa-libgbm-devel libxcb-devel yaml-cpp-devel libcap-devel libstdc++-static \
+    wlr-protocols-devel
 # shellcheck source=/dev/null
 source /ctx/stack.env
 
