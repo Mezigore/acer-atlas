@@ -74,6 +74,11 @@ for f in /usr/bin/inputplumber /usr/bin/powerstation /usr/lib/steamos-manager /u
     /usr/lib64/acer-atlas/mesa-main/libvulkan_intel.so; do
     if ldd "$f" | grep 'not found'; then echo "$f: missing libraries"; exit 1; fi
 done
+# the stored Mesa build was linked against an earlier base: check its symbols too (if this fails,
+# bump MESA_REBUILD in stack.env for a new build)
+if ldd -r /usr/lib64/acer-atlas/mesa-main/libvulkan_intel.so 2>&1 | grep -E 'undefined symbol|not found'; then
+    echo "the stored Mesa build does not fit this base image: bump MESA_REBUILD in stack.env"; exit 1
+fi
 [[ $(rpm -E %fedora) == "$(sed -n 's/^FEDORA_RELEASE=//p' /ctx/stack.env)" ]] ||
     { echo "the base image is Fedora $(rpm -E %fedora): update FEDORA_RELEASE in stack.env and the Containerfile"; exit 1; }
 

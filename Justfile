@@ -95,6 +95,10 @@ build $target_image=image_name $tag=default_tag:
 
     # the tag is also Bazzite's channel the image is built on: stable or testing
     BUILD_ARGS=("--build-arg" "BASE_TAG=${tag}" "--jobs=3")
+    # a stored Mesa build (build.yml sets MESA_IMAGE), else Mesa is built in this build
+    if [[ -n "${MESA_IMAGE:-}" ]]; then
+        BUILD_ARGS+=("--build-arg" "MESA_IMAGE=${MESA_IMAGE}")
+    fi
     LABELS=()
     if [[ -z "$(git status -s)" ]]; then
         GIT_SHA=$(git rev-parse --short HEAD)

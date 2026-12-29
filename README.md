@@ -83,7 +83,7 @@ builder stages that start from the same image (same kernel headers and libraries
 | `kmods` | `acer-wmi`, `acer-wmi-battery`, `hid-acer-ec`; `intel-hid` and `ucsi_acpi` rebuilt from the OGC source of the image's kernel with our patch | [`kernel/`](kernel/) |
 | `daemons` | InputPlumber, PowerStation, steamos-manager | upstream commit + [`patches/`](patches/) |
 | `mangoapp` | MangoHud's `mangoapp` | upstream commit + [`patches/mangohud/`](patches/mangohud/) |
-| `mesa` | Mesa main, Intel Vulkan driver only | [`stack.env`](stack.env) |
+| `mesa` | Mesa main, Intel Vulkan driver only; built once per version and stored as `ghcr.io/mezigore/acer-atlas-mesa`, so every daily image carries the same driver file and games' shader caches survive image updates | [`stack.env`](stack.env), [`patches/mesa/`](patches/mesa/) |
 | `decky` | Decky Loader and the plugin releases (sha256-checked); AnyAspectRatio's frontend from source | [`stack.env`](stack.env) |
 
 The final stage ([`build_files/build.sh`](build_files/build.sh)) puts the modules in

@@ -74,6 +74,32 @@ jobs:
           echo "IMAGE_REGISTRY=${IMAGE_REGISTRY,,}" >> ${GITHUB_ENV}
           echo "IMAGE_NAME=${IMAGE_NAME,,}" >> ${GITHUB_ENV}
 
+      # Mesa is built once per version (its pins in stack.env, patches/mesa/, build-mesa.sh) and
+      # stored as a small image; later builds reuse the same driver file, so the shader caches of
+      # games survive image updates. Pull requests build it locally and store nothing.
+      - name: Mesa driver (built once per version)
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          PUSH: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key=$(cat <(grep -E '^(MESA_|FEDORA_RELEASE=)' stack.env) build_files/build-mesa.sh patches/mesa/*.patch | sha256sum | cut -c1-16)
+          ref="${IMAGE_REGISTRY}/${IMAGE_NAME}-mesa:${CHANNEL}-${key}"
+          if [[ $PUSH == true ]]; then
+            echo "$REGISTRY_TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          fi
+          if podman pull -q "$ref" >/dev/null 2>&1; then
+            echo "Reusing the stored Mesa build $ref"
+          else
+            echo "Building Mesa for $ref"
+            podman build --build-arg BASE_TAG="$CHANNEL" --target mesa-artifact \
+              --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+              --tag "$ref" --file Containerfile .
+            if [[ $PUSH == true ]]; then podman push "$ref"; fi
+          fi
+          echo "MESA_IMAGE=$ref" >> "$GITHUB_ENV"
+
       # This actually builds the container image
       - name: Build Image
         id: build-image
