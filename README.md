@@ -1,115 +1,143 @@
-# Acer Atlas (Bazzite/SteamOS)
+<p align="center">
+  <img src="docs/images/atlas-8-hero.jpg" alt="Acer Predator Atlas 8" width="100%">
+</p>
 
-[Bazzite](https://bazzite.gg) Deck with support for the **Acer Predator Atlas 8** (PA08-I51)
-built in. It boots into Steam's Game Mode, and the Atlas's controls, power settings, fans,
-battery limit and overlay work through Steam's own menus, like a Steam Deck on SteamOS.
+<h1 align="center">Acer Atlas</h1>
 
-It is an unofficial image, not made or supported by Acer, Valve or Universal Blue. Everything
-in it has been submitted upstream (Linux, InputPlumber, PowerStation, steamos-manager, Bazzite,
-MangoHud). Each part leaves this image once Bazzite ships it; when nothing is left, switch back
-to Bazzite.
+<p align="center">
+  <b>Bazzite for the Acer Predator Atlas 8</b><br>
+  Boots into Steam's Game Mode, with every control and setting where a Steam Deck has it.
+</p>
 
-> **Status (2026-12-29):** first builds. Every part is the version that runs on the author's
-> Atlas 8 (BIOS V1.05, EC 1.3); the image as a whole has not yet been booted on a device.
+<p align="center">
+  <a href="https://github.com/Mezigore/acer-atlas/actions/workflows/build.yml"><img src="https://github.com/Mezigore/acer-atlas/actions/workflows/build.yml/badge.svg" alt="Build status"></a>
+  <a href="https://bazzite.gg"><img src="https://img.shields.io/badge/based_on-Bazzite_Deck-6550B3" alt="Based on Bazzite Deck"></a>
+  <img src="https://img.shields.io/badge/device-Predator_Atlas_8_(PA08--I51)-375C86" alt="Device: Predator Atlas 8 (PA08-I51)">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4D5C70" alt="License: Apache-2.0"></a>
+</p>
 
-## What it adds
+Acer Atlas is a [Bazzite](https://bazzite.gg) Deck image with full support for the Predator
+Atlas 8 built in. The controls, TDP, fans, battery limit and performance overlay all work
+through Steam's own menus, just like on a Steam Deck. It's rebuilt every day on top of
+Bazzite's newest release.
 
-| Area | What you get | From (upstream state) |
-|---|---|---|
-| Controls | Steam, Quick Access (top right) and the rear M1/M2 buttons as native Steam Deck buttons; the controller named "Atlas 8" | InputPlumber [#840](https://github.com/ShadowBlip/InputPlumber/pull/840) (open) |
-| Handheld detection | Bazzite treats the Atlas as a handheld: PowerStation on, TuneD and thermald off | Bazzite [#6565](https://github.com/ublue-os/bazzite/pull/6565) (open) |
-| TDP | Steam's TDP slider (10–35 W, boost 25 W); Acer's performance mode follows it | PowerStation [#71](https://github.com/ShadowBlip/PowerStation/pull/71) (open), steamos-manager [#19](https://github.com/OpenGamingCollective/steamos-manager/pull/19) (open) |
-| Performance modes | Acer's EC modes (Quiet, Balanced, Turbo) as a standard platform profile | kernel driver `hid-acer-ec` (v3 sent to linux-input) |
-| Fans and temperatures | CPU and board temperatures, both fan speeds, fan control (firmware curve by default) | kernel driver `acer-wmi` (v2 sent to platform-driver-x86) |
-| Battery | 80 % charge limit in Steam's settings | `acer-wmi-battery` (merged for Linux 7.5), steamos-manager [#20](https://github.com/OpenGamingCollective/steamos-manager/pull/20) (open) |
-| Power button | hold for Steam's power menu, a quick tap sleeps and wakes | `intel-hid` (v3 sent to platform-driver-x86) |
-| USB-C | both ports work; no "bogus connector number" log flood | `ucsi_acpi` (v3 sent to linux-usb) |
-| Overlay | Steam's performance overlay shows both fans, and no zeros for what an Intel iGPU cannot report | MangoHud [#2263](https://github.com/flightlessmango/MangoHud/pull/2263) (open), [#2170](https://github.com/flightlessmango/MangoHud/pull/2170) (open, not ours) |
-| Vulkan driver | Mesa main's Intel driver (`c3d4571`) for 64-bit Vulkan, with our fix for a hang in descriptor set layouts with binding 65535 ([`patches/mesa/`](patches/mesa/)): two Unreal Engine 4 games that hung the GPU on Mesa 26.3.3 run on it | Mesa main; OpenGL, video and 32-bit stay on the system's Mesa |
-| Decky Loader | installed on first boot with three plugins: [Atlas 8](https://github.com/Mezigore/decky-atlas8) (fans, lighting, vibration), [decky-xess](https://github.com/Mezigore/decky-xess) (XeSS on the XMX units: one switch, "XMX for every game", downloads xess-xmx-linux, Intel's graphics compiler and the XeSS SDK, 138 MB, the first time), [AnyAspectRatio](https://github.com/TLin-Y/SteamAnyAspectRatioMods) (16:10 game fixes; 2.6.0, the first release with the Quick Access fixes of [#31](https://github.com/TLin-Y/SteamAnyAspectRatioMods/pull/31)) | Decky Loader 4.0.1-pre1 |
-| Lights and tilt | stick rings and logo off after every boot (the Atlas 8 plugin turns them on); the controller's tilt-to-stick off (Windows' PredatorSense turns it on) | |
-| Optional | Acer's battery calibration (read the warning below); a read-only charging log | |
+## Features
 
-Not included: Acer's sensor-hub firmware (the gyro needs it; it is not redistributable), and
-signed kernel drivers (see Secure Boot).
+| Feature | What you get |
+|---|---|
+| **Controls** | The Steam, Quick Access and rear M1/M2 buttons work as Steam Deck buttons, and Steam shows the controller as "Atlas 8". |
+| **Handheld mode** | Bazzite recognises the Atlas as a handheld: PowerStation manages power, and TuneD and thermald stay off. |
+| **TDP** | Steam's TDP slider from 10 to 35 W. Acer's performance modes (Quiet, Balanced, Turbo) follow it. |
+| **Fans and temperatures** | Both fan speeds and the CPU and board temperatures, also in Steam's performance overlay. The firmware fan curve stays the default. |
+| **Battery** | An 80 % charge limit in Steam's Settings → System. |
+| **Power button** | Hold for Steam's power menu, tap to sleep and wake. |
+| **Graphics** | The Intel Vulkan driver from Mesa's development branch, with our fix for a hang. It stays the same across daily updates, so games keep their shader caches. |
+| **USB-C** | Both Thunderbolt ports work, without the kernel log flood. |
+| **Decky Loader** | Installed on first boot with three plugins: [Atlas 8](https://github.com/Mezigore/decky-atlas8) (fans, lighting, vibration), [decky-xess](https://github.com/Mezigore/decky-xess) (XeSS on the Arc GPU's XMX units) and [AnyAspectRatio](https://github.com/TLin-Y/SteamAnyAspectRatioMods) (16:10 fixes for games). |
+| **Quiet by default** | The stick rings and logo light stay off after boot (the Atlas 8 plugin turns them on), and so does the controller's tilt-to-stick. |
 
 ## Install
 
-Turn **Secure Boot off** in the firmware setup first (press F2 at power on). With Secure Boot on,
-the kernel refuses this image's drivers: the Atlas still boots, but without the Atlas 8 drivers.
+1. Turn **Secure Boot off** in the firmware setup (press F2 at power-on). This image's kernel
+   drivers aren't signed.
+2. Install Bazzite Deck, the "Handheld" edition from [bazzite.gg](https://bazzite.gg).
+3. In Desktop Mode, open Konsole and run:
 
-Install Bazzite Deck ("Handheld" edition from [bazzite.gg](https://bazzite.gg)), then in
-Desktop Mode open Konsole and run (for Bazzite's testing channel, use `:testing`):
+   ```sh
+   sudo rpm-ostree rebase ostree-unverified-registry:ghcr.io/mezigore/acer-atlas:stable
+   systemctl reboot
+   ```
 
-```sh
-sudo rpm-ostree rebase ostree-unverified-registry:ghcr.io/mezigore/acer-atlas:stable
-systemctl reboot
-```
+   To follow Bazzite's testing channel, use `:testing` instead of `:stable`.
 
-After the reboot, `ujust acer-atlas-status` shows what is active. Steam's Quick Access menu has
-the TDP slider, Decky (the plug icon) has the Atlas 8 plugin, and Settings → System has the
-charge limit.
+After the reboot, `ujust acer-atlas-status` shows what's active. In Game Mode:
 
-Updates come like Bazzite's: the image is rebuilt every day on top of Bazzite's newest image of
-the same channel.
+- **TDP:** the Performance tab of the Quick Access menu.
+- **Atlas 8 plugin:** Decky, the plug icon in the Quick Access menu.
+- **Charge limit:** Settings → System.
 
-## Back to Bazzite
+Updates arrive the same way as Bazzite's.
+
+### Back to Bazzite
 
 ```sh
 sudo rpm-ostree rebase ostree-image-signed:docker://ghcr.io/ublue-os/bazzite-deck:stable
 systemctl reboot
 ```
 
-Or pick the previous entry in the boot menu. Decky Loader and its plugins are in your home
-folder and stay; remove them with `ujust setup-decky uninstall` if you like.
+Or pick the previous entry in the boot menu. Decky Loader and its plugins live in your home
+folder and stay; `ujust setup-decky uninstall` removes them.
 
-## Optional features
+## Extras
 
-- **Battery calibration:** `sudo atlas-calibrate-battery start` runs Acer's firmware
-  calibration (a full discharge and charge, keep the charger in). **Warning:** on the author's
-  Atlas, after a calibration ended the charger stayed unused until it was unplugged and plugged
-  in again, and the Atlas ran down to 0 %. Watch the end of a run; `sudo atlas-calibrate-battery
-  cancel` stops it.
-- **Charging log:** `/var/log/atlas-charging/` (30 days), for chargers that are plugged in but
-  not used.
+**Battery calibration:** `sudo atlas-calibrate-battery start` runs Acer's firmware
+calibration: a full discharge and recharge, with the charger connected the whole time.
+`sudo atlas-calibrate-battery cancel` stops it.
 
-## How it is built
+> [!CAUTION]
+> Once, after a calibration finished, the Atlas stopped drawing power from the connected
+> charger and ran down to 0&nbsp;%. Unplugging and replugging the charger fixed it. Keep an eye
+> on the end of a run.
 
-`Containerfile` builds everything on top of `ghcr.io/ublue-os/bazzite-deck:<channel>`, in
-builder stages that start from the same image (same kernel headers and libraries):
+**Charging log:** a read-only record in `/var/log/atlas-charging/` (30 days), for
+chargers that are plugged in but not used.
 
-| Stage | Builds | From |
-|---|---|---|
-| `kmods` | `acer-wmi`, `acer-wmi-battery`, `hid-acer-ec`; `intel-hid` and `ucsi_acpi` rebuilt from the OGC source of the image's kernel with our patch | [`kernel/`](kernel/) |
+The gyro needs Acer's sensor-hub firmware, which can't be redistributed, so it isn't part of
+this image.
+
+## Upstream first
+
+Every change here is submitted to the project it belongs to. Each part leaves this image once
+Bazzite ships it, and when nothing is left, Bazzite itself is the recommended system.
+
+| Area | Upstream |
+|:---|:---|
+| Controls | InputPlumber [#840](https://github.com/ShadowBlip/InputPlumber/pull/840) |
+| Handheld detection | Bazzite [#6565](https://github.com/ublue-os/bazzite/pull/6565) |
+| TDP | PowerStation [#71](https://github.com/ShadowBlip/PowerStation/pull/71), steamos-manager [#19](https://github.com/OpenGamingCollective/steamos-manager/pull/19) |
+| Charge limit | Linux `acer-wmi-battery` (in Linux 7.5), steamos-manager [#20](https://github.com/OpenGamingCollective/steamos-manager/pull/20) |
+| Performance modes | Linux `hid-acer-ec` (linux-input) |
+| Fans and temperatures | Linux `acer-wmi` (platform-driver-x86) |
+| Power button | Linux `intel-hid` (platform-driver-x86) |
+| USB-C | Linux `ucsi_acpi` (linux-usb) |
+| Overlay | MangoHud [#2263](https://github.com/flightlessmango/MangoHud/pull/2263) |
+| Vulkan driver | Mesa ([`patches/mesa/`](patches/mesa/)) |
+
+## How it's built
+
+The [`Containerfile`](Containerfile) builds on `ghcr.io/ublue-os/bazzite-deck:<channel>`, in
+builder stages that start from that same image, so kernel headers and libraries match.
+
+| Stage | Builds | Source |
+|:---|:---|:---|
+| `kmods` | `acer-wmi`, `acer-wmi-battery`, `hid-acer-ec`, plus `intel-hid` and `ucsi_acpi` with our patch | [`kernel/`](kernel/) |
 | `daemons` | InputPlumber, PowerStation, steamos-manager | upstream commit + [`patches/`](patches/) |
 | `mangoapp` | MangoHud's `mangoapp` | upstream commit + [`patches/mangohud/`](patches/mangohud/) |
-| `mesa` | Mesa main, Intel Vulkan driver only; built once per version and stored as `ghcr.io/mezigore/acer-atlas-mesa`, so every daily image carries the same driver file and games' shader caches survive image updates | [`stack.env`](stack.env), [`patches/mesa/`](patches/mesa/) |
+| `mesa` | Mesa's Intel Vulkan driver, built once per version (`ghcr.io/mezigore/acer-atlas-mesa`) | [`stack.env`](stack.env), [`patches/mesa/`](patches/mesa/) |
 | `decky` | Decky Loader and the plugin releases (sha256-checked) | [`stack.env`](stack.env) |
 
-The final stage ([`build_files/build.sh`](build_files/build.sh)) puts the modules in
-`/usr/lib/modules/<kernel>/updates/acer-atlas/` (they take precedence over the kernel's own),
-replaces the three daemons and `mangoapp` at their package paths, points the Intel Vulkan driver
-file at Mesa main, adds bazzite#6565 to Bazzite's hardware setup, and rebuilds the initramfs.
-[`system_files/`](system_files/) holds the `acer-atlas` command, the boot units, the udev rule
-and the first-boot Decky setup.
+The final stage ([`build_files/build.sh`](build_files/build.sh)) installs the modules and
+daemons, points the Vulkan driver at the new Mesa, adds Bazzite #6565 to Bazzite's hardware
+setup, and rebuilds the initramfs.
+[`system_files/`](system_files/) holds the `acer-atlas` command, the boot units and the
+first-boot Decky setup. If one of our drivers doesn't build for a new Bazzite kernel, that
+day's build stops, and you keep the last image that worked.
 
-A build stops if one of our own drivers does not build for a new Bazzite kernel: you keep the
-last image that worked. `intel-hid` and `ucsi_acpi` are rebuilt only from the source of the
-exact kernel; if our patch no longer fits, that image keeps the stock driver and says so in
-`acer-atlas versions`.
+GitHub Actions builds both channels every day
+([`build.yml`](.github/workflows/build.yml)), starting from Universal Blue's
+[image-template](https://github.com/ublue-os/image-template).
 
-GitHub Actions builds both channels every day ([`.github/workflows/build.yml`](.github/workflows/build.yml)),
-starting from Universal Blue's [image-template](https://github.com/ublue-os/image-template).
+## Licence
 
-## How this code is written
+The image's own files (`build_files/`, `system_files/`, `Containerfile`, `Justfile`) are
+Apache-2.0 ([`LICENSE`](LICENSE)). The kernel sources in `kernel/` are GPL-2.0-or-later. The
+patches in `patches/` are under their projects' licences: GPL-3.0 for InputPlumber and
+PowerStation, MIT for steamos-manager, MangoHud and Mesa. Decky Loader (GPL-2.0), the
+Atlas 8 and decky-xess plugins (BSD-3-Clause) and AnyAspectRatio (MIT, with its own
+third-party notices) are included unchanged.
 
-The scripts and patches here were written with an LLM coding assistant. David Melikidze reviews
-them and tests them on his own Atlas 8.
+---
 
-## Licences
-
-The image's own files (`build_files/`, `system_files/`, `Containerfile`, `Justfile`): Apache-2.0
-([`LICENSE`](LICENSE)). The kernel sources in `kernel/` are GPL-2.0-or-later (see their SPDX lines). The
-patches in `patches/` are under their projects' licences (InputPlumber, PowerStation: GPL-3.0;
-steamos-manager: MIT; MangoHud: MIT). Decky Loader (GPL-2.0), the Atlas 8 and decky-xess plugins
-(BSD-3-Clause) and AnyAspectRatio (MIT, with its own third-party notices) are included unchanged.
+<sub>Acer Atlas is an independent project, not affiliated with or endorsed by Acer, Valve or Universal Blue.\
+Acer, Predator and Atlas are trademarks of Acer Inc. Product images © Acer Inc., from Acer's [press release](https://news.acer.com/acer-expands-gaming-portfolio-with-predator-atlas-8-handheld-powered-by-intel).\
+Written with an LLM coding assistant, then reviewed and tested on an Atlas 8 by David Melikidze.</sub>
