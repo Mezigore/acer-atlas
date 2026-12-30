@@ -13,8 +13,7 @@ dnf5 -y install --setopt=install_weak_deps=False --skip-unavailable \
     libdrm-devel expat-devel zlib-devel libzstd-devel \
     libX11-devel libxcb-devel libXext-devel libXrandr-devel libxshmfence-devel \
     wayland-devel wayland-protocols-devel libdisplay-info-devel \
-    libclc spirv-tools-devel spirv-llvm-translator-devel \
-    nodejs nodejs-npm
+    libclc spirv-tools-devel spirv-llvm-translator-devel
 
 KVER=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -printf '%f\n')
 [[ $(wc -w <<<"$KVER") == 1 ]] || { echo "expected one kernel, found: $KVER"; exit 1; }

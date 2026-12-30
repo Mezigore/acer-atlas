@@ -26,7 +26,7 @@ to Bazzite.
 | USB-C | both ports work; no "bogus connector number" log flood | `ucsi_acpi` (v3 sent to linux-usb) |
 | Overlay | Steam's performance overlay shows both fans, and no zeros for what an Intel iGPU cannot report | MangoHud [#2263](https://github.com/flightlessmango/MangoHud/pull/2263) (open), [#2170](https://github.com/flightlessmango/MangoHud/pull/2170) (open, not ours) |
 | Vulkan driver | Mesa main's Intel driver (`c3d4571`) for 64-bit Vulkan, with our fix for a hang in descriptor set layouts with binding 65535 ([`patches/mesa/`](patches/mesa/)): two Unreal Engine 4 games that hung the GPU on Mesa 26.3.3 run on it | Mesa main; OpenGL, video and 32-bit stay on the system's Mesa |
-| Decky Loader | installed on first boot with three plugins: [Atlas 8](https://github.com/Mezigore/decky-atlas8) (fans, lighting, vibration), [decky-xess](https://github.com/Mezigore/decky-xess) (XeSS on the XMX units: one switch, "XMX for every game", downloads xess-xmx-linux, Intel's graphics compiler and the XeSS SDK, 138 MB, the first time), [AnyAspectRatio](https://github.com/TLin-Y/SteamAnyAspectRatioMods) (16:10 game fixes, with the Quick Access fixes of [#31](https://github.com/TLin-Y/SteamAnyAspectRatioMods/pull/31)) | Decky Loader 4.0.1-pre1 |
+| Decky Loader | installed on first boot with three plugins: [Atlas 8](https://github.com/Mezigore/decky-atlas8) (fans, lighting, vibration), [decky-xess](https://github.com/Mezigore/decky-xess) (XeSS on the XMX units: one switch, "XMX for every game", downloads xess-xmx-linux, Intel's graphics compiler and the XeSS SDK, 138 MB, the first time), [AnyAspectRatio](https://github.com/TLin-Y/SteamAnyAspectRatioMods) (16:10 game fixes; 2.6.0, the first release with the Quick Access fixes of [#31](https://github.com/TLin-Y/SteamAnyAspectRatioMods/pull/31)) | Decky Loader 4.0.1-pre1 |
 | Lights and tilt | stick rings and logo off after every boot (the Atlas 8 plugin turns them on); the controller's tilt-to-stick off (Windows' PredatorSense turns it on) | |
 | Optional | Acer's battery calibration (read the warning below); a read-only charging log | |
 
@@ -84,7 +84,7 @@ builder stages that start from the same image (same kernel headers and libraries
 | `daemons` | InputPlumber, PowerStation, steamos-manager | upstream commit + [`patches/`](patches/) |
 | `mangoapp` | MangoHud's `mangoapp` | upstream commit + [`patches/mangohud/`](patches/mangohud/) |
 | `mesa` | Mesa main, Intel Vulkan driver only; built once per version and stored as `ghcr.io/mezigore/acer-atlas-mesa`, so every daily image carries the same driver file and games' shader caches survive image updates | [`stack.env`](stack.env), [`patches/mesa/`](patches/mesa/) |
-| `decky` | Decky Loader and the plugin releases (sha256-checked); AnyAspectRatio's frontend from source | [`stack.env`](stack.env) |
+| `decky` | Decky Loader and the plugin releases (sha256-checked) | [`stack.env`](stack.env) |
 
 The final stage ([`build_files/build.sh`](build_files/build.sh)) puts the modules in
 `/usr/lib/modules/<kernel>/updates/acer-atlas/` (they take precedence over the kernel's own),
@@ -112,5 +112,4 @@ The image's own files (`build_files/`, `system_files/`, `Containerfile`, `Justfi
 ([`LICENSE`](LICENSE)). The kernel sources in `kernel/` are GPL-2.0-or-later (see their SPDX lines). The
 patches in `patches/` are under their projects' licences (InputPlumber, PowerStation: GPL-3.0;
 steamos-manager: MIT; MangoHud: MIT). Decky Loader (GPL-2.0), the Atlas 8 and decky-xess plugins
-(BSD-3-Clause) and AnyAspectRatio (MIT, with its own third-party notices) are included unchanged
-apart from AnyAspectRatio's rebuilt frontend.
+(BSD-3-Clause) and AnyAspectRatio (MIT, with its own third-party notices) are included unchanged.
