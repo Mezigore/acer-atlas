@@ -5,7 +5,7 @@
 <h1 align="center">Acer Atlas</h1>
 
 <p align="center">
-  <b>Bazzite for the Acer Predator Atlas 8</b><br>
+  <b>Bazzite(SteamOS) for the Acer Predator Atlas 8</b><br>
   Boots into Steam's Game Mode, with every control and setting where a Steam Deck has it.
 </p>
 
