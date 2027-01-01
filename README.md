@@ -33,7 +33,7 @@ Bazzite's newest release.
 | **Power button** | Hold for Steam's power menu, tap to sleep and wake. |
 | **Graphics** | The Intel Vulkan driver from Mesa's development branch, with our fix for a hang. It stays the same across daily updates, so games keep their shader caches. |
 | **USB-C** | Both Thunderbolt ports work, without the kernel log flood. |
-| **Decky Loader** | Installed on first boot with three plugins: [Atlas 8](https://github.com/Mezigore/decky-atlas8) (fans, lighting, vibration), [decky-xess](https://github.com/Mezigore/decky-xess) (XeSS on the Arc GPU's XMX units) and [AnyAspectRatio](https://github.com/TLin-Y/SteamAnyAspectRatioMods) (16:10 fixes for games). |
+| **Decky Loader** | Installed on first boot with three plugins: [Atlas 8](https://github.com/Mezigore/decky-atlas8) (fans, lighting, vibration, Reboot to Windows in the power menu), [decky-xess](https://github.com/Mezigore/decky-xess) (XeSS on the Arc GPU's XMX units) and [AnyAspectRatio](https://github.com/TLin-Y/SteamAnyAspectRatioMods) (16:10 fixes for games). |
 | **Quiet by default** | The stick rings and logo light stay off after boot (the Atlas 8 plugin turns them on), and so does the controller's tilt-to-stick. |
 
 ## Install
